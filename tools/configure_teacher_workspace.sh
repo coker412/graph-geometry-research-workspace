@@ -45,15 +45,29 @@ runtime_files = {
     "tools/export_teacher_framework.sh",
     "tools/verify_teacher_framework.sh",
 }
-for path in root.rglob("*"):
-    if not path.is_file() or path.suffix not in suffixes:
+# Only localize shipped framework text. In particular, keep live projects,
+# immutable snapshots, evidence, and per-item overrides byte-for-byte.
+manifest = root / "MANIFEST.sha256"
+if manifest.is_file():
+    paths = (root / line.split(maxsplit=1)[1].lstrip("*") for line in manifest.read_text().splitlines() if line.strip())
+else:
+    paths = (p for folder in ("tools", "templates", "agents/core", "agents/protocols", "agents/instructions")
+             for p in (root / folder).rglob("*"))
+    from itertools import chain
+    paths = chain(root.glob("*.md"), [root / "problems/important-conjectures/runner.toml"], paths)
+for path in paths:
+    if not path.is_file() or path.suffix not in suffixes or path.is_symlink():
         continue
-    if path.relative_to(root).as_posix() in runtime_files:
+    rel = path.relative_to(root)
+    if rel.as_posix() in runtime_files or rel.parts[0] in {"projects", "exports", ".git"}:
         continue
-    content = path.read_text(encoding="utf-8")
+    if not path.resolve().is_relative_to(root.resolve()) or ".." in rel.parts:
+        raise ValueError(f"invalid framework manifest path: {rel}")
+    original = content = path.read_text(encoding="utf-8")
     for old, new in replacements.items():
         content = content.replace(old, new)
-    path.write_text(content, encoding="utf-8")
+    if content != original:
+        path.write_text(content, encoding="utf-8")
 PY
 
 echo "工作区路径：$WORKSPACE_ROOT"

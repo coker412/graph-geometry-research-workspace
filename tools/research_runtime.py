@@ -127,24 +127,42 @@ def local(project: Path, name: str, *, exists: bool = True) -> Path:
     return path
 
 
-def phase_config(config: dict, item: dict, state: dict | None = None) -> dict:
-    phase = str(item.get('config', {}).get('phase', config.get('phase', 'research')))
+def phase_config(config: dict, item: dict, state: dict | None = None, *,
+                 phase: str | None = None, decision: bool = False) -> dict:
+    settings = item.get('config', {})
+    phase = phase or settings.get('phase', config.get('phase', 'research'))
     if phase not in PHASES:
         raise ValueError(f'unknown phase: {phase}')
-    models = config.get('phase_model', {})
-    if not isinstance(models, dict):
-        raise ValueError('phase_model must be a table')
-    model = str(models.get(phase, config.get('model', ''))).strip()
-    efforts = config.get('phase_effort', {})
-    if not isinstance(efforts, dict):
-        raise ValueError('phase_effort must be a table')
-    effort = efforts.get(phase, config.get('reasoning_effort', 'high')
-                         if phase == 'research' else PHASES[phase][0])
-    if effort not in {'medium', 'high', 'xhigh'}:
-        raise ValueError(f'unsupported effort: {effort}')
-    if effort == 'xhigh' and phase not in {'critical-audit', 'stuck-escalation'}:
-        raise ValueError('xhigh requires critical-audit or stuck-escalation phase')
-    return {**config, 'phase': phase, 'model': model, 'reasoning_effort': effort}
+    resolved = {**config, 'phase': phase}
+    sources = {}
+    adjustment = None
+    for key, table, fallback in [('model', 'phase_model', ''),
+                                 ('reasoning_effort', 'phase_effort', PHASES[phase][0])]:
+        choices = config.get(table, {})
+        if not isinstance(choices, dict):
+            raise ValueError(f'{table} must be a table')
+        # Re-entry (mixed lanes and certification) keeps explicit selections.
+        prior = config.get('selection_sources', {}).get(key)
+        if key in config.get('call_overrides', {}):
+            value, source = config['call_overrides'][key], 'call'
+        elif key in settings:
+            value, source = settings[key], 'item'
+        elif prior in {'call', 'item'}:
+            value, source = config[key], prior
+        elif phase in choices:
+            value, source = choices[phase], f'{table}.{phase}'
+        elif prior and prior not in {'built-in', 'global'}:
+            value, source = config[key], prior
+        elif key in config and prior in {None, 'global'}:
+            value, source = config[key], 'global'
+        else:
+            value, source = fallback, 'built-in'
+            if decision and key == 'reasoning_effort' and value == 'medium':
+                value, adjustment = 'high', 'first step or strategy review'
+        if not isinstance(value, str) or (key == 'reasoning_effort' and not re.fullmatch(r'[a-z][a-z0-9_-]*', value)):
+            raise ValueError(f'unsupported {key}: {value!r}')
+        resolved[key], sources[key] = value.strip(), source
+    return {**resolved, 'selection_sources': sources, 'default_adjustment': adjustment}
 
 
 def evidence_slice(project: Path, spec: dict, mode: str, budget: dict | None = None,
@@ -223,37 +241,159 @@ def evidence_slice(project: Path, spec: dict, mode: str, budget: dict | None = N
     return (rendered, {**spec, 'slice_sha256': slice_digest.hexdigest(), 'bytes': count})
 
 
+def committed_result(project: Path, round_id: str) -> tuple[dict, str]:
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,100}', round_id):
+        raise ValueError('invalid round ID')
+    base = f'.runtime/rounds/{round_id}'
+    path = local(project, base + '/ROUND_RESULT.json')
+    result_hash = read_json(local(project, base + '/APPLIED.json'))['result_sha256']
+    with path.open('rb') as handle:
+        raw = handle.read(128 * 1024 + 1)
+    if len(raw) > 128 * 1024 or sha(raw) != result_hash:
+        raise ValueError('committed result changed; inspect sealed evidence')
+    return json.loads(raw), result_hash
+
+
+def ledger_entry(c: dict) -> str:
+    return (f'### {c["id"]} ({c["status"]})\n\n{c["statement"]}\n\n'
+            f'Assumptions: {c["assumptions"]}\nDependencies: {c["dependencies"]}\n'
+            f'Source: {c["source"]}\nChecks: {c["checks"]}\n'
+            f'Evidence: `{c["statement_file"]}` (hash and slice in round result).\n')
+
+
+def indexed_claim(project: Path, ledger: str, cid: str) -> tuple[dict | None, dict]:
+    heading = re.search(r'^### ' + re.escape(cid) + r' \(', ledger, re.M)
+    markers = re.findall(r'^<!-- runtime-round:([\w-]+) -->$', ledger[:heading.start()] if heading else '', re.M)
+    if not markers:
+        return None, {}
+    result, _ = committed_result(project, markers[-1])
+    claim = next((c for c in result['new_claims'] if c['id'] == cid), None)
+    return claim, result
+
+
+def recover_claim(project: Path, cid: str, mode: str) -> tuple[dict, list]:
+    """Use the append-only ledger's original round marker, including for old V2 claims."""
+    if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_.-]{0,79}', cid):
+        raise ValueError('invalid claim ID')
+    ledger = local(project, 'verification-ledger.md').read_text()
+    if re.search(r'^Claim status: ' + re.escape(cid) + r' (withdrawn|superseded)\b', ledger, re.M):
+        raise ValueError(f'{cid} withdrawn or superseded; see verification-ledger.md for scope and reason')
+    claim, result = indexed_claim(project, ledger, cid)
+    if not claim:
+        raise ValueError(f'{cid}: no committed V2 locator; consult the original ledger entry and its evidence')
+    if mode == 'offline' and claim['source'] != 'internal-offline':
+        raise ValueError(f'{cid}: ineligible provenance')
+    if ledger_entry(claim) not in ledger:
+        raise ValueError(f'{cid}: ledger statement or status changed; reconcile with its committed result')
+    specs = [e for e in result['evidence'] if e['file'] == claim['statement_file']]
+    if not specs:
+        raise ValueError(f'{cid}: missing original evidence')
+    for spec in specs:
+        evidence_slice(project, spec, mode, capture_limit=0)
+    return claim, specs
+
+
+def working_manifest(project: Path) -> dict:
+    path = local(project, '.runtime/evidence.json', exists=False)
+    return read_json(path) if path.exists() else {'evidence': []}
+
+
+def includes_history(problem: str) -> bool:
+    return bool(re.search(r'^## (?:Attempts so far|Historical routes|Known results and reliable sources)\s*$', problem, re.M | re.I))
+
+
 def compile_packet(root: Path, project: Path, problem: Path, config: dict,
-                   item: dict, mode: str, extra: str = '') -> tuple[str, dict]:
+                   item: dict, mode: str, extra: str = '', *, initial_state: str | None = None) -> tuple[str, dict]:
     phase = config.get('phase', 'research')
     task_version = config.get('research_task_version', 0)
     if type(task_version) is not int or task_version not in {0, 1}:
         raise ValueError('research_task_version must be 0 or 1')
-    task_state = tasks.read(project, tasks.TASK_FILE)
+    independent = config.get('context_strategy') == 'independent'
+    task_state = {} if independent else tasks.read(project, tasks.TASK_FILE)
     if task_state.get('active') and not task_version:
         raise ValueError('active research task requires research_task_version=1')
     if phase == 'literature' and mode != 'connected':
         raise ValueError('literature phase requires explicit connected information mode')
     budget = context_budget(config.get('context_budget', {}))
-    parts = []
     sizes = {}
-    for label, path in (
-        ('constitution', root / 'AGENTS.md'),
-        ('research-core', root / 'agents/core/research-core.md'),
-        ('protocol', root / f'agents/protocols/{PHASES[phase][1]}.md'),
-        ('queue-core', root / 'agents/core/queue-core.md'),
-        ('result-contract', root / 'agents/protocols/round-result.md'),
-        ('problem', problem), ('state', project / 'CURRENT_STATE.md'),
-    ):
-        if path.stat().st_size > budget['packet_hard_bytes']:
-            raise ValueError(f'packet component exceeds budget: {label}; select evidence slices')
-        body = path.read_text(encoding='utf-8')
+    rules = ("Preserve the effective problem, including quantifiers, normalization and user constraints. "
+             "Derive and test mathematics. Track assumptions, exact evidence and gaps; a calculation "
+             "or an author's check cannot certify a proof. Keep delegation and external services "
+             "within existing authorizations. Offline excludes web, connectors and external literature. "
+             "Use original sources when connected. A complete main candidate requires project review.")
+    if independent:
+        rules += (" Work from definitions. Test a reformulation, example, estimate or construction "
+                  "and follow promising implications through the difficult step. Introduce objects "
+                  "as needed. Record the actual derivation, checks, failed steps and their scope. "
+                  "Separate proved steps, conjectures and conditional premises. Use the supplied "
+                  "starting materials only, plus sources permitted by the information mode; do not "
+                  "consult prior project work. Return JSON with derivation (Markdown text) and "
+                  "main_candidate (boolean, true for a full proof or decisive counterexample).")
+    else:
+        if phase == 'research':
+            rules += (" Choose this step from the full effective problem, relevant evidence and your mathematical "
+                      "judgment. The previous next target is a suggestion. Even after local progress, ask how it "
+                      "could close the original problem. Follow a better structure, example, computation or relevant "
+                      "theory as warranted, within the authorized sources. Carry the chosen idea through a concrete test. "
+                      "To spend the next scheduled research call on a fresh reading, return next_context=independent.")
+        rules += (" Select evidence by relevance. Treat old routes and subgoals as revisable. "
+                  "Check each inherited claim by ID in verification-ledger.md, including withdrawal or supersession, before reuse. Preserve unfinished formulas, "
+                  "transformations, failure and remaining obligation in notes with exact ranges. "
+                  "Keep sealed notes intact. The runner writes shared state. "
+                  "Required: schema_version=1, round_id, packet_sha256, round_status, queue_status, "
+                  "summary, active_gap, next_target, acceptance, checks, new_claims and evidence. "
+                  "For routine work use progress or no-progress, queue_status=pushing; closed_gaps and new_gaps "
+                  "are lists (empty when none). Each evidence entry has file, 1-based start/end, whole-file sha256, "
+                  "purpose and source. Each new claim has id, statement, assumptions, dependencies, checks, "
+                  "status (at most proof-draft), source and statement_file. For offline use internal-offline. "
+                  "Reuse exact evidence for the next target. For unchanged frontier use frontier_unchanged=true "
+                  "with no-progress. See "
+                  "agents/protocols/round-result.md for field details as needed.")
+    stable_parts = ['## protocol\n\n' + rules]
+    sizes['rules'] = len(rules.encode())
+    if phase != 'research':
+        body = (root / f'agents/protocols/{PHASES[phase][1]}.md').read_text()
+        stable_parts.append(body)
+        sizes['phase-protocol'] = len(body.encode())
+    parts = []
+    files = [('problem', problem)]
+    starts = item.get('config', {}).get('starting_files', [])
+    if not isinstance(starts, list):
+        raise ValueError('starting_files must list snapshot paths')
+    for name in starts:
+        path = local(problem.parent, name)
+        allowed = ('starting', 'references') if mode == 'connected' else ('starting',)
+        if Path(name).parts[0] not in allowed or path.suffix.lower() not in {'.txt', '.md'}:
+            raise ValueError('starting file must be permitted UTF-8 text in the immutable snapshot')
+        files.append((f'starting material {name}', path))
+    if not independent:
+        files.append(('state', project / 'CURRENT_STATE.md'))
+    for label, path in files:
+        if label == 'state' and initial_state is not None and not path.exists():
+            body = initial_state
+        else:
+            if path.stat().st_size > budget['packet_hard_bytes']:
+                raise ValueError(f'packet component exceeds budget: {label}')
+            body = path.read_text(encoding='utf-8')
+        if label == 'problem' and not body.strip():
+            raise ValueError('empty effective problem')
         sizes[label] = len(body.encode())
         parts.append(f'## {label}\n\n{body}')
-    # Keep shared instructions before project-specific values so consecutive
-    # packets retain an identical prefix. This does not guarantee server caching.
-    stable_parts = parts[:5]
-    parts = parts[5:]
+    if independent:
+        if phase != 'research' or mode not in {'offline', 'connected'}:
+            raise ValueError('independent context requires ordinary V2 research in offline or connected mode')
+        if problem.name == 'problem.md' and includes_history(parts[0]):
+            raise ValueError('legacy problem contains research history: supply the complete effective-problem.md with confirmed constraints')
+        header = f'Information mode: {mode}\nSearch contract: {item.get("search_contract", "either")}\n'
+        prefix = '# Independent exploration\n\n' + stable_parts[0] + '\n\n'
+        packet = prefix + header + '\n'.join(parts)
+        size = len(packet.encode())
+        if size > budget['packet_hard_bytes']:
+            raise ValueError('complete independent packet exceeds byte budget')
+        return packet, dict(context_strategy='independent', phase=phase, information_mode=mode,
+            research_task_version=0, bytes=size, components_bytes=sizes, budget_unit='utf8-bytes',
+            stable_prefix_bytes=len(prefix.encode()), evidence_rendered_bytes=0, evidence=[],
+            problem_sha256=digest(problem), packet_sha256=sha(packet.encode()), budget=budget)
     evidence = []
     seen_slices = {}
     evidence_saved_bytes = 0
@@ -261,11 +401,68 @@ def compile_packet(root: Path, project: Path, problem: Path, config: dict,
     evidence_parts = []
     deferred = []
     inline_count = 0
-    manifest = local(project, '.runtime/evidence.json', exists=False)
-    if manifest.exists():
-        specs = read_json(manifest).get('evidence')
-        if not isinstance(specs, list) or len(specs) > MAX_RESULT_EVIDENCE:
-            raise ValueError('invalid evidence list or too many slices')
+    manifest = working_manifest(project)
+    header = (f'## Round context\nPhase: {phase}\nInformation mode: {mode}\n'
+              f'Search contract: {item.get("search_contract", "either")}\n'
+              f'Stagnation threshold: {item.get("stagnation_rounds_before_blocked", 0)}\n'
+              f'Project: {project}\nProblem SHA256: {digest(problem)}\n'
+              'The effective problem governs scope. State records the previous findings and proposed next step.\n')
+    if task_version:
+        active = task_state.get('active')
+        if active and active['contract']['problem_sha256'] != digest(problem):
+            header += "The previous task binds a different statement; use the revised problem's PLAN.\n"
+            active = None
+        task_info = ('Research task protocol: 1. One CLI call is an execution step, not task completion.\n'
+                     'Test the bridge to the full problem. Use superseded for a justified replacement.\n'
+                     'Read .runtime/routes.json by route ID when selecting or reopening a recorded route.\n'
+                     'Task state (author reports, not certification):\n'
+                     + json.dumps(dict(active=active, totals=task_state.get('totals')), ensure_ascii=False))
+        if phase == 'research' and active:
+            task_info += ('\nChoose PLAN.research_task before work. To continue, give just the active id. To replace it, '
+                          'give this round id, objective, acceptance and the same problem_sha256, plus '
+                          'PLAN.replace_task_reason.')
+        parts.append(task_info)
+    specs = manifest.get('evidence')
+    if not isinstance(specs, list) or len(specs) > MAX_RESULT_EVIDENCE:
+        raise ValueError('invalid evidence list or too many slices')
+    specs = list(specs)
+    requested_claims = item.get('config', {}).get('use_claims', [])
+    if not isinstance(requested_claims, list) or not all(isinstance(cid, str) for cid in requested_claims):
+        raise ValueError('use_claims must list claim IDs')
+    for cid in reversed(requested_claims):
+        claim, slices = recover_claim(project, cid, mode)
+        parts.append('## Requested claim\n' + json.dumps(claim, ensure_ascii=False))
+        specs = slices + [entry for entry in specs if entry not in slices]
+    if specs:
+        ledger_path = local(project, 'verification-ledger.md', exists=False)
+        ledger = ledger_path.read_text() if ledger_path.exists() else ''
+        files_selected = {spec['file'] for spec in specs if isinstance(spec, dict) and 'file' in spec}
+        for cid, status in re.findall(r'^Claim status: ([A-Za-z][A-Za-z0-9_.-]*) (withdrawn|superseded)\b', ledger, re.M):
+            if not re.search(r'^### ' + re.escape(cid) + r' \(', ledger, re.M):
+                continue  # Unstructured historical entries keep their manual reconciliation.
+            claim, _ = indexed_claim(project, ledger, cid)
+            if (claim and claim['statement_file'] in files_selected and
+                    (mode == 'connected' or claim['source'] == 'internal-offline')):
+                parts.append(f"Claim {cid} is {status}. Its archived evidence remains historical; "
+                             "do not use this claim as a premise. See its ledger reconciliation.")
+    pending = next((entry for entry in manifest.get('pending_explorations', [])
+                    if mode == 'connected' or entry['mode'] == 'offline'), None)
+    if pending:
+        saved, bound = committed_result(project, pending['round_id'])
+        if (pending['sha256'] != bound or saved['round_status'] != 'independent-exploration'
+                or pending['mode'] != saved['information_mode']):
+            raise ValueError('independent derivation changed')
+        parts.append(f"## Compare saved exploration {pending['round_id']}\n"
+                     f"Read .runtime/rounds/{pending['round_id']}/ROUND_RESULT.json, SHA256 {bound}. "
+                     f"Original problem SHA256 {saved['problem_sha256']}; check the original packet if scope changed. "
+                     "Compare the effective problem and exact hypotheses, existing lemmas, failed steps "
+                     "and their excluded scope. Explain the changed mechanism or repeated implication. "
+                     "Return comparison {round_id, outcome, basis, reference}. Outcomes: duplicate "
+                     "(reference=existing claim ID), excluded (reference=recorded route ID), distinct "
+                     "or unresolved (reference=checked evidence path). Cite the exact common or different "
+                     "hypothesis in basis. Reusing an old result/exclusion earns no new progress. For additional "
+                     "work that advances the problem, name its separate hashed file in followup_evidence.")
+    if specs:
         for spec in specs:
             body, record = evidence_slice(project, spec, mode,
                 capture_limit=budget['max_single_evidence_bytes'])
@@ -303,18 +500,6 @@ def compile_packet(root: Path, project: Path, problem: Path, config: dict,
         parts.append('## Evidence selection\nNo slice manifest yet. Follow exact CURRENT_STATE IDs; '
                      'read only the needed ranges. Return hashed evidence slices for the next round. '
                      'Missing historical evidence is unknown, not disproved or certified.')
-    header = (f'## Round context\nPhase: {phase}\nInformation mode: {mode}\n'
-              f'Search contract: {item.get("search_contract", "either")}\n'
-              f'Stagnation threshold: {item.get("stagnation_rounds_before_blocked", 0)}\n'
-              f'Project: {project}\nProblem SHA256: {digest(problem)}\n'
-              'The state section supplies the objective, gap and next action. '
-              'Included protocols are already loaded; do not re-read the full workflow.\n')
-    if task_version:
-        header += ('Research task protocol: 1. One CLI call is an execution step, not task completion.\n'
-                   'Preserve the sealed task objective; actually test the bridge to the main problem.\n'
-                   'Read .runtime/routes.json by route ID when selecting or reopening a recorded route.\n'
-                   'Task state (author reports, not certification):\n'
-                   + json.dumps({k: task_state.get(k) for k in ('active', 'totals')}, ensure_ascii=False) + '\n')
     sizes['evidence'] = sum(e['bytes'] for e in evidence)
     sizes['round-instructions'] = len(extra.encode())
     prefix = '# Research packet\n\n' + '\n\n'.join(stable_parts) + '\n\n'
@@ -342,7 +527,8 @@ def compile_packet(root: Path, project: Path, problem: Path, config: dict,
     route_directory = {}
     if task_version:
         preview, route_directory = tasks.route_preview(
-            project, mode, min(8192, max(0, budget['packet_hard_bytes'] - size - 2)))
+            project, mode, min(8192, max(0, budget['packet_hard_bytes'] - size - 2)),
+            mentioned=set(re.findall(r'[A-Za-z0-9_.-]+', header + '\n'.join(parts))))
         sizes['route-directory'] = len(preview.encode())
         if preview:
             text += '\n\n' + preview
@@ -354,9 +540,9 @@ def compile_packet(root: Path, project: Path, problem: Path, config: dict,
         warnings.append('some evidence is referenced, not inlined; read exact ranges before use')
     if route_directory.get('omitted'):
         warnings.append('route directory is partial; consult source-eligible records by ID as needed')
-    if sizes['state'] > 8192:
+    if sizes.get('state', 0) > 8192:
         warnings.append('legacy CURRENT_STATE above 8 KiB; next V2 result must fit 12 KiB')
-    return text, dict(research_task_version=task_version, bytes=size, budget_unit='utf8-bytes',
+    return text, dict(context_strategy='continue', comparison=pending, research_task_version=task_version, bytes=size, budget_unit='utf8-bytes',
                       token_upper_estimate=size, token_method='utf8-bytes-upper-bound',
                       components_bytes=sizes, evidence=evidence, warnings=warnings,
                       phase=phase, information_mode=mode, problem_sha256=digest(problem),
@@ -390,6 +576,61 @@ def validate_result(project: Path, directory: Path, value: dict) -> None:
         raise ValueError('wrong result schema or round id')
     if value.get('packet_sha256') != read_json(directory / 'PACKET.json')['packet_sha256']:
         raise ValueError('result does not match this research packet')
+    packet = read_json(directory / 'PACKET.json')
+    if packet.get('context_strategy') == 'independent':
+        if (set(value) != {'schema_version', 'round_id', 'packet_sha256', 'derivation',
+                           'main_candidate', 'round_status', 'new_claims', 'evidence', 'information_mode', 'problem_sha256'}
+                or value['information_mode'] != packet['information_mode']
+                or value['problem_sha256'] != packet['problem_sha256']
+                or type(value['main_candidate']) is not bool
+                or not isinstance(value['derivation'], str) or not value['derivation'].strip()
+                or value['round_status'] != 'independent-exploration'
+                or value['new_claims'] != [] or value['evidence'] != []):
+            raise ValueError('independent result requires an authored derivation and candidate flag')
+        return
+    for spec in packet.get('evidence', []) if packet.get('context_strategy') else ():
+        if digest(local(project, spec['file'])) != spec['sha256']:
+            raise ValueError('selected input evidence changed during research')
+    pending = packet.get('comparison')
+    if pending:
+        comp = value.get('comparison')
+        if not isinstance(comp, dict) or comp.get('round_id') != pending['round_id']:
+            raise ValueError('missing comparison to saved exploration')
+        _, bound = committed_result(project, pending['round_id'])
+        if bound != pending['sha256']:
+            raise ValueError('comparison result hash mismatch')
+        required_text(comp, 'basis')
+        ref = required_text(comp, 'reference')
+        if comp.get('outcome') == 'duplicate':
+            previous, historical = recover_claim(project, ref, packet['information_mode'])
+            if any(isinstance(c, dict) and c.get('statement') == previous['statement'] and
+                   c.get('assumptions') == previous['assumptions'] for c in value.get('new_claims', [])):
+                raise ValueError('duplicate comparison cannot register the same statement as a new claim')
+        elif comp.get('outcome') == 'excluded':
+            route = tasks.restored_routes(project).get(ref, {})
+            if route.get('status') != 'eliminated' or not route.get('evidence_slices'):
+                raise ValueError('excluded requires a scoped, evidenced historical route')
+            historical = route['evidence_slices']
+            for spec in historical:
+                evidence_slice(project, spec, packet['information_mode'], capture_limit=0)
+        elif comp.get('outcome') not in {'distinct', 'unresolved'} or ref not in {
+                e['file'] for e in value.get('evidence', [])}:
+            raise ValueError('comparison requires an outcome and direct evidence')
+        assessment = value.get('progress', {})
+        if not isinstance(assessment, dict):
+            raise ValueError('comparison progress must be an object')
+        credited = (value.get('round_status') in {'progress', 'candidate-solution'} or
+                    value.get('new_claims') or value.get('closed_gaps') or
+                    assessment.get('claimed_kind') in
+                    {'frontier-advance', 'enabling-result', 'route-elimination', 'candidate-solution'})
+        if comp['outcome'] in {'duplicate', 'excluded'} and credited:
+            previous_hashes = {s['sha256'] for s in historical}
+            if not any(e.get('file') == comp.get('followup_evidence') and e.get('sha256') not in previous_hashes
+                       for e in value.get('evidence', []) if isinstance(e, dict)):
+                raise ValueError('repeated work cannot count as progress without separate followup_evidence')
+    if 'next_context' in value and (value['next_context'] != 'independent' or packet.get('phase') != 'research'
+            or value.get('queue_status', 'pushing') != 'pushing'):
+        raise ValueError('next_context=independent requires an ongoing ordinary research round')
     for key in ('summary', 'active_gap', 'next_target', 'acceptance', 'checks'):
         required_text(value, key)
     if value.get('round_status') not in {'progress', 'no-progress', 'candidate-solution', 'blocked'}:
@@ -403,7 +644,7 @@ def validate_result(project: Path, directory: Path, value: dict) -> None:
     if status not in STATUS:
         raise ValueError('invalid or human-only queue status')
     if status == 'solved-awaiting-human-verification' and value['round_status'] != 'candidate-solution':
-        raise ValueError('global freeze requires candidate-solution')
+        raise ValueError('candidate hold requires candidate-solution')
     # Stagnation certificates require human interpretation; do not auto-block.
     if status == 'blocked':
         raise ValueError('use needs-human-review for a stagnation certificate')
@@ -446,7 +687,7 @@ def validate_result(project: Path, directory: Path, value: dict) -> None:
             raise ValueError(f'invalid {key}')
     if value['round_status'] == 'candidate-solution':
         if status != 'solved-awaiting-human-verification':
-            raise ValueError('candidate-solution must explicitly request the global freeze')
+            raise ValueError('candidate-solution must explicitly request the candidate hold')
         scope = value.get('solution_scope')
         packet = read_json(directory / 'PACKET.json')
         if not isinstance(scope, dict):
@@ -495,7 +736,43 @@ def section_replace(text: str, heading: str, body: str) -> str:
 
 
 def render_updates(project: Path, directory: Path, result: dict) -> dict[str, bytes]:
+    manifest = working_manifest(project)
+    packet = read_json(directory / 'PACKET.json')
+    if packet.get('phase') == 'research':
+        manifest.pop('next_independent', None)
+        if result.get('next_context') == 'independent':
+            manifest['next_independent'] = dict(problem_sha256=packet['problem_sha256'], mode=packet['information_mode'])
+    if packet.get('context_strategy') == 'independent':
+        entry = dict(round_id=directory.name, mode=packet['information_mode'],
+                     sha256=digest(directory / 'ROUND_RESULT.json'))
+        manifest.setdefault('pending_explorations', []).append(entry)
+        index = (f"\nIndependent derivation (author report, pending comparison): "
+                 f"`{directory.relative_to(project)}/ROUND_RESULT.json` SHA256 {entry['sha256']}\n")
+        updates = {'progress.md': local(project, 'progress.md').read_bytes() + index.encode(),
+                   '.runtime/evidence.json': (json.dumps(manifest, ensure_ascii=False) + '\n').encode()}
+        if result['main_candidate']:
+            updates['.conjecture-status'] = b'needs-human-review\n'
+            state = local(project, 'CURRENT_STATE.md').read_text()
+            updates['CURRENT_STATE.md'] = re.sub(r'^- queue-status:.*$', '- queue-status: `needs-human-review`', state, flags=re.M).encode()
+        return updates
+    if packet.get('comparison'):
+        manifest['pending_explorations'].remove(packet['comparison'])
+    manifest['evidence'] = result['evidence']
     task_updates, task_note = tasks.render(project, directory, result)
+    if result.get('frontier_unchanged') is True:
+        if (result['round_status'] != 'no-progress' or result['new_claims'] or result.get('route_changes')
+                or result.get('new_gaps') or result.get('closed_gaps')
+                or (result['evidence'] and result['evidence'] != working_manifest(project)['evidence'])
+                or result.get('queue_status', 'pushing') != local(project, '.conjecture-status').read_text().strip()
+                or result.get('research_task', {}).get('close_reason', 'continue') != 'continue'):
+            raise ValueError('frontier_unchanged conflicts with a reported change')
+        pointer = f"\nUnchanged frontier: `{directory.relative_to(project)}/ROUND_RESULT.json`\n"
+        updates = {**task_updates, 'progress.md': local(project, 'progress.md').read_bytes() + pointer.encode()}
+        if not result['evidence']:
+            manifest['evidence'] = working_manifest(project)['evidence']
+        if manifest != working_manifest(project):
+            updates['.runtime/evidence.json'] = (json.dumps(manifest, ensure_ascii=False) + '\n').encode()
+        return checked_updates(project, updates, result)
     status = result.get('queue_status', 'pushing')
     if result['round_status'] == 'candidate-solution':
         status = 'solved-awaiting-human-verification'
@@ -536,7 +813,7 @@ def render_updates(project: Path, directory: Path, result: dict) -> dict[str, by
         f'- 活动路线：{", ".join(result.get("active_routes", []))}\n'
         f'- 受阻路线：{", ".join(result.get("blocked_routes", []))}')
     state = section_replace(state, '## Next bounded round',
-        f'- 目标：{result["next_target"]}\n- 验收：{result["acceptance"]}\n' + task_note)
+        f'- 建议目标：{result["next_target"]}\n- 建议验收：{result["acceptance"]}\n' + task_note)
     pointers = [f'- `{e["file"]}#L{e["start"]}-L{e["end"]}`; sha256={e["sha256"]}; {e["purpose"]}'
                 for e in result['evidence']]
     pointers += [f'- 新声明 `{c["id"]}`：`{c["status"]}`；见 verification-ledger.md 与 `{c["statement_file"]}`'
@@ -599,15 +876,11 @@ def render_updates(project: Path, directory: Path, result: dict) -> dict[str, by
             '当前缺口尚未关闭时，不存在由这些局部结果到主结论的已证箭头。')
     updates = {'CURRENT_STATE.md': state.encode(), '.conjecture-status': (status + '\n').encode(),
                'progress.md': local(project, 'progress.md').read_bytes() + summary.encode(),
-               '.runtime/evidence.json': (json.dumps({'evidence': result['evidence']}, ensure_ascii=False, indent=2) + '\n').encode(),
+               '.runtime/evidence.json': (json.dumps(manifest, ensure_ascii=False, indent=2) + '\n').encode(),
                'proof-map.md': proof_map.encode(), 'research-tree.md': tree.encode()}
     if result['new_claims']:
         entries = [marker]
-        for c in result['new_claims']:
-            entries.append(f'### {c["id"]} ({c["status"]})\n\n{c["statement"]}\n\n'
-                           f'Assumptions: {c["assumptions"]}\nDependencies: {c["dependencies"]}\n'
-                           f'Source: {c["source"]}\nChecks: {c["checks"]}\n'
-                           f'Evidence: `{c["statement_file"]}` (hash and slice in round result).\n')
+        entries.extend(ledger_entry(c) for c in result['new_claims'])
         updates['verification-ledger.md'] = local(project, 'verification-ledger.md').read_bytes() + ('\n\n' + '\n'.join(entries)).encode()
     if result.get('new_gaps') or result.get('closed_gaps'):
         delta = (f'\n\n{marker}\n## Frontier report (not certification)\n\n'
@@ -627,6 +900,10 @@ def render_updates(project: Path, directory: Path, result: dict) -> dict[str, by
             old = (updates[name].decode() if name in updates
                    else path.read_text() if path.exists() else '# 路线记录\n')
             updates[name] = section_replace(old, '## 队列路线增量（作者自报）', body).encode()
+    return checked_updates(project, updates, result)
+
+
+def checked_updates(project: Path, updates: dict, result: dict) -> dict:
     # A valid old hash is not enough when this very transaction changes the
     # evidence file. Reject before journaling rather than save an immediately
     # stale manifest that prevents the next packet from being compiled.

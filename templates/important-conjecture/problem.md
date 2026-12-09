@@ -21,16 +21,9 @@ Prove or construct a counterexample to:
 
 > Complete formal conclusion.
 
-## Known results and reliable sources
+## Required starting material (optional)
 
-- Known special cases:
-- Nearby theorems that do not directly resolve this problem:
-- Original papers or books:
-
-## Attempts so far
-
-- Route and exact failure point:
-- Next testable assertion and its effect on the original problem:
+Include only facts, definitions or excerpts the researcher explicitly requires as starting inputs. Record confirmed revisions and their source here. Keep historical attempts and evaluations in project notes.
 
 ## Researcher priorities (optional)
 

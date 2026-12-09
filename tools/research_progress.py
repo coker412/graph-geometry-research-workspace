@@ -92,10 +92,20 @@ def round_dir(project: Path, round_id: str) -> Path:
 
 def prepare(project: Path, round_id: str, attempt: int, *, retrospective=False,
             baseline: Path | None = None, research_task_version: int = 0,
-            problem_sha256: str = "") -> Path:
+            problem_sha256: str = "", revision_source: str = "", choose_task: bool = False) -> Path:
     if baseline is not None and not retrospective:
         raise ValueError("prospective baseline must be the live CURRENT_STATE.md")
     previous = summary(project)
+    active = previous['research_tasks'].get('active')
+    revised = research_task_version and active and active['contract']['problem_sha256'] != problem_sha256
+    if revised and revision_source:
+        path = local_file(project, revision_source)
+        if not revision_source.startswith('input-snapshots/') or digest(path) != problem_sha256:
+            raise ValueError('task revision must bind the current immutable problem snapshot')
+        task = dict(id=round_id, objective='', acceptance='', problem_sha256=problem_sha256)
+    else:
+        task = tasks.contract(project, round_id, problem_sha256) if research_task_version else None
+    can_replace = bool(choose_task and research_task_version and active and not revised and not retrospective)
     directory = round_dir(project, round_id)
     # Never reuse a completed/interrupted packet for a new launch.
     directory.mkdir(parents=True, exist_ok=False)
@@ -108,10 +118,13 @@ def prepare(project: Path, round_id: str, attempt: int, *, retrospective=False,
         "baseline_source": str(baseline),
         "started_at": datetime.now(timezone.utc).isoformat(),
         "before_sha256": digest(directory / "BEFORE.md"),
-        "previous_decision": scheduling_decision(previous),
+        "previous_decision": ({"action": "assess", "reason": "Revised effective problem"}
+                              if revised and previous['decision']['action'] != 'certify' else scheduling_decision(previous)),
         "verified_decision": previous["decision"],
         "research_task_version": research_task_version,
-        "research_task": tasks.contract(project, round_id, problem_sha256) if research_task_version else None,
+        "research_task": task,
+        **({"can_replace_task": True} if can_replace else {}),
+        "revised_task": active if revised else None, "revision_source": revision_source if revised else "",
         "task_state_sha256": digest(project / tasks.TASK_FILE) if (project / tasks.TASK_FILE).exists() else None,
         "previous_family": (previous["latest"] or {}).get("family"),
         "previous_round_id": (previous["latest"] or {}).get("round_id"),
@@ -123,7 +136,7 @@ def prepare(project: Path, round_id: str, attempt: int, *, retrospective=False,
         "strategy_review": "none",
     }
     if research_task_version:
-        plan["research_task"] = tasks.contract(project, round_id, problem_sha256)
+        plan["research_task"] = {} if can_replace else task
     write_new(directory / "PLAN.json", plan)
     write_new(directory / "RESULT.json", empty_result())
     return directory
@@ -152,6 +165,7 @@ def seal_plan(project: Path, directory: Path) -> None:
             support[name] = digest(local_file(project, name))
     write_new(directory / "PLAN.lock.json", {
         "supporting_evidence_sha256": support,
+        "start_sha256": digest(directory / "START.json"),
         "sha256": digest(directory / "PLAN.json"),
         "before_sha256": start["before_sha256"],
         "sealed_at": datetime.now(timezone.utc).isoformat(),
@@ -177,6 +191,8 @@ def sealed_bundle(project: Path, directory: Path) -> dict:
     lock = read(directory / "PLAN.lock.json")
     if digest(directory / "BEFORE.md") != start["before_sha256"]:
         raise ValueError("baseline changed")
+    if "start_sha256" in lock and digest(directory / "START.json") != lock["start_sha256"]:
+        raise ValueError("task START differs from sealed plan")
     if lock["before_sha256"] != start["before_sha256"]:
         raise ValueError("plan baseline mismatch")
     if digest(directory / "PLAN.json") != lock["sha256"]:
@@ -243,7 +259,7 @@ def import_round_result(project: Path, directory: Path) -> None:
     result = {
         **{key: meta[key] for key in ("claimed_kind", "main_problem_effect", "scope_limitations", "evidence_level")},
         "claim": value["summary"], "gap_after": value["active_gap"],
-        "discharged_obligations": value["closed_gaps"], "new_obligations": value["new_gaps"],
+        "discharged_obligations": value.get("closed_gaps", []), "new_obligations": value.get("new_gaps", []),
         "next_test": value["next_target"] + "\nAcceptance: " + value["acceptance"],
         "evidence": list(dict.fromkeys([entry["file"] for entry in value["evidence"]]
                                       + [str(source.relative_to(project.resolve()))])),
@@ -292,6 +308,10 @@ def assess(project: Path, directory: Path) -> dict:
         assessment.update(claimed_kind=result["claimed_kind"], claim=result["claim"],
                           gap_before=plan["gap_before"], gap_after=result["gap_after"],
                           evidence_level=result["evidence_level"], next_test=result["next_test"])
+        # Identical derivation bytes under renamed files are still the same evidence.
+        assessment["derivation_hashes"] = sorted({h for name, h in bundle["evidence_sha256"].items()
+                                                  if name.startswith(("notes/", "code/"))})
+        assessment["remaining"] = (result.get("research_task") or {}).get("remaining_obligations") or result["gap_after"]
         assessment["result_signature"] = hashlib.sha256(json.dumps(
             {"result": result, "evidence": bundle["evidence_sha256"]},
             ensure_ascii=False, sort_keys=True,
@@ -398,7 +418,7 @@ def decision(rows: list[dict], *, search_contract="either", stagnation_limit=0) 
     elif result["no_frontier_rounds"] >= 3:
         result.update(action="review-strategy", reason="连续三轮未缩小核心缺口；比较路线价值并建议是否暂停")
     elif kind == "frontier-advance":
-        result.update(action="continue", reason="已有经审查的缺口缩小；执行下一项有界验收")
+        result.update(action="continue", reason="已有经审查的缺口缩小；结合原题与新证据选择后续任务")
     elif kind == "route-elimination":
         result.update(action="bounded-test", reason="只排除了限定范围；停止该范围的重复搜索，测试尚未排除部分")
     else:
@@ -438,7 +458,18 @@ def self_report_signal(rows: list[dict]) -> dict:
                 row.get("obstacle") and row.get("obstacle") == latest.get("obstacle")):
             signal["same_obstacle_steps"] += 1
         expected -= 1
-    if signal["same_obstacle_steps"] >= 2 or signal["auxiliary_steps"] >= 3:
+    pair = rows[-2:]
+    replay = False
+    if signal['same_obstacle_steps'] >= 2:
+        old, new = pair
+        hashes = set(new.get('derivation_hashes', ()))
+        new_work = bool(hashes - set(old.get('derivation_hashes', ()))) and bool(new.get('remaining'))
+        replay = (new.get('claimed_kind') == old.get('claimed_kind') == 'repeat' or
+                  (not new_work and new.get('mechanism') == old.get('mechanism')))
+    signal['repeated_without_derivation'] = replay
+    if replay or (signal["auxiliary_steps"] >= 3 and not (
+            rows[-1].get('remaining') and set(rows[-1].get('derivation_hashes', ()))
+            - set(rows[-2].get('derivation_hashes', ())))):
         signal.update(action="review-strategy", reason="作者自报持续未达核心验收：提交机制比较及回传测试；不认定数学停滞")
     return signal
 
@@ -505,20 +536,26 @@ agents/protocols/round-result.md 的 Research task protocol 1；路径引用 RES
 的稳定 notes/code 文件。runner 维护跨轮任务，不直接改 .runtime/research-task.json；
 mix 暂不接收 route_changes，结构变化仍按兼容模式的路线记录规则保存。
 """
-    delivery = (
-        "结束只填写 ROUND_RESULT.json，另在 progress 对象填 claimed_kind、main_problem_effect、"
-        "scope_limitations、evidence_level（至多 proof-draft）。runner 从同一份结果生成并封存评估 RESULT；"
-        "不重复填写 RESULT.json，不手动 seal-result。"
-        if round_result else
-        "结束填写 RESULT.json 的实际变化、范围、义务和稳定证据，用同一命令的 seal-result 封存。"
-    )
+    if round_result:
+        return (f"Fill {directory}/PLAN.json and seal it with "
+                f"python {Path(__file__).resolve()} seal-plan --project {project} --round {directory.name}. "
+                f"Previous action: {read(directory / 'START.json')['previous_decision']['action']}. "
+                "For review-strategy cite the comparison in strategy_review; for switch-route change "
+                "mechanism or cite reopening_basis. Record your result once, in ROUND_RESULT.json. "
+                "progress = {claimed_kind, main_problem_effect, scope_limitations, evidence_level}. "
+                "When tasks are enabled supply research_task {id, step_outcome, close_reason, "
+                "remaining_obligations, bridge_evidence}. For a partial step use auxiliary or inconclusive "
+                "with close_reason=continue and a notes/code evidence path. "
+                "A method change can be worked through in this call.")
+    delivery = "结束填写 RESULT.json 的实际变化、范围、义务和稳定证据，用同一命令的 seal-result 封存。"
     return f"""
 进展包：{directory}；上轮动作：{scheduling_decision(previous)['action']}。
 开工填写 PLAN.json（作者、稳定方法族/障碍 ID、机制、原缺口、验收）；执行
 `python {Path(__file__).resolve()} seal-plan --project {project} --round {directory.name}`。
 PLAN 封存后不改；临时转向写入结果。{delivery}
 若START.research_task_version=1，填写/保留PLAN.research_task的跨步骤目标与原验收；
-辅助步骤不另开任务，结果须给实际回传或失败证据。自报复盘要求不代表数学停滞认证。
+若 START.can_replace_task 为真，PLAN.research_task 只填旧 id 即可接续；换任务则写 replace_task_reason，
+给出本轮 ID、新目标及验收，保留题面哈希。结果须给实际回传或失败证据。自报复盘要求不代表数学停滞认证。
 证明正文只写一次，评估引用它；勿锁定仍会改写的状态/台账/CHECKPOINT。
 普通回合不新增独立评审调用：没有获授权的独立审查者则保留 self-report，不填 REVIEW，
 不计作已验证推进或数学停滞。候选解、决定性反例、高风险共同依赖及等级升级仍按认证协议处理。

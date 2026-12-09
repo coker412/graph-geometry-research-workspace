@@ -27,6 +27,7 @@ Required fields:
   of one file are valid. Evidence exceeding automatic-loading budgets remains
   valid: the next packet defers it with exact hashed pointers. Read those slices
   before use; never split proofs or drop hypotheses to fit loading budgets.
+- For a no-progress round with the same frontier, `frontier_unchanged: true` preserves the index and records the result pointer. Keep new failure or calculation evidence in notes.
 - progress: {claimed_kind, main_problem_effect, scope_limitations, evidence_level}.
   claimed_kind: frontier-advance | route-elimination | enabling-result |
   experimental-signal | reformulation | repeat | inconclusive | regression |
@@ -44,7 +45,7 @@ A full candidate requires queue_status=solved-awaiting-human-verification and:
 - audit: {checks: ["pass", ... ten entries], report_file: <path in evidence>};
   unlike claim.checks, audit.checks IS an array. Include a proof-draft main claim.
 Read proof-audit (also counterexample-audit for counterexamples). The runner
-freezes globally for review; it does not verify the proof. An incomplete audit
+holds the affected project for review; it does not verify the proof. An incomplete audit
 of a full candidate uses needs-human-review, not a claim that no candidate exists.
 
 Keep state at target 6 KiB, maximum 12 KiB/300 lines. The writer refreshes the
@@ -65,12 +66,19 @@ count UTF-8 bytes, not model tokens.
 ## Research task protocol 1 (only if PACKET.json or mixed START enables it)
 
 One ordinary call, or one completed mixed-isolated integration, is one step.
-A task persists until its original acceptance is met or
-its route seriously exhausted; no minimum duration or compulsory breakthrough.
-PLAN.research_task contains exactly {id, objective, acceptance, problem_sha256}.
-Keep supplied identity/hash and existing objective/acceptance verbatim. For a
-new task choose a critical-path obligation, with assumptions, quantifiers and
-effect on the original gap in its acceptance. Fields are single-line. Seal PLAN.
+A task persists until acceptance, evidenced exhaustion, or an explicit supersession; no minimum duration or compulsory breakthrough.
+The full PLAN.research_task contract is {id, objective, acceptance, problem_sha256}.
+When START.can_replace_task is true the research task starts unselected. To
+continue, supply just {id} for the active task; START preserves its full contract.
+To select a different task before doing the work, give
+PLAN.replace_task_reason, use the current round ID and new objective/acceptance,
+and keep the supplied problem_sha256. A local result may reveal that its route
+cannot close the full problem. Choose a test that bears on the original target;
+preserve its assumptions and quantifiers. Seal PLAN before executing the selected step.
+
+In ordinary V2 research, next_target is the author's proposal. If a fresh reading
+of the problem is more promising, the optional ROUND_RESULT field
+`"next_context": "independent"` requests it for the next scheduled research call in auto mode.
 
 After auxiliary success actually substitute into the original dependency chain
 and attempt the bridge. Record added hypotheses, lost endpoints, uncontrolled
@@ -82,7 +90,8 @@ Exhausting a route never authorizes ending a continuous project.
 
 Required ROUND_RESULT.research_task (mixed integration: RESULT.research_task):
 - id: sealed ID; step_outcome: auxiliary | target-resolved | route-elimination | inconclusive.
-- close_reason: continue | acceptance-met | route-exhausted | budget-exhausted | certification-pause.
+- close_reason: continue | acceptance-met | route-exhausted | budget-exhausted | certification-pause | superseded.
+- For superseded, preserve remaining_obligations and give revision_reason and successor {objective, acceptance}. A replacement can follow work on the new method within this same call. The runner retains the predecessor and neither acceptance nor exhaustion is counted.
 - remaining_obligations: concrete strings; [] only if none remain for this task.
 - bridge_evidence: nonempty list of notes/ or code/ paths included in evidence.
 - acceptance_evidence: same path type, required for acceptance-met; also requires

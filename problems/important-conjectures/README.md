@@ -12,7 +12,7 @@ Bounded Codex step: definitions, examples, approaches, or current gap
 Next eligible problem
     ↓ Return to the remaining gap on a later pass
 Complete main proof or decisive main counterexample
-    ↓ Ten audit checks, global hold, queue exit
+    ↓ Ten audit checks, hold the candidate project for review
 Researcher reviews and decides whether to finish, resume, or authorize escalation
 ```
 
@@ -75,7 +75,7 @@ Complete `items/hadwiger-conjecture/problem.md` under this directory. Put refere
 
 An explicit request for continuous/background research uses this queue. Do not substitute one manual round or a chat Goal. An explicit request for mix mode means `mixed-isolated` in the item's configuration, with two isolated branches and integration.
 
-Use `project_path` to adopt an existing project. Check `ready`, `enabled`, `max_attempts`, and the state schema. `doctor --slug <slug>` checks the selected problem and required tools; unrelated format faults do not block a dedicated startup, but complete-candidate global holds still apply.
+Use `project_path` to adopt an existing project. Check `ready`, `enabled`, `max_attempts`, and the state schema. `doctor --slug <slug>` checks the selected problem and required tools; unrelated format faults do not block a dedicated startup, and candidate holds apply to the project and explicitly listed dependencies.
 
 After explicit researcher acceptance, reconcile machine status through `set-status` within the accepted scope and record its evidence. Use `paused` if continued research was not requested. Do not retain a stale acceptance hold or remove one based on self-review.
 
@@ -171,7 +171,7 @@ Problem-level concurrency and branch concurrency are separate. Two dedicated mix
 | `pushing` | Yes | Concrete next research action |
 | `paused` | No | Researcher pause |
 | `needs-human-review` | No | Incomplete main-candidate audit, a required researcher decision, or integrity recovery |
-| `solved-awaiting-human-verification` | No | Complete main candidate; global hold |
+| `solved-awaiting-human-verification` | No | Complete main candidate; project hold |
 | `needs-human-input` | No | Substantive ambiguity or missing decision |
 | `needs-escalation-approval` | No | Further work depends on an unauthorized external call |
 | `blocked` | No | Structural route exhaustion with the required renewed exploration |
@@ -187,7 +187,7 @@ Problem-level concurrency and branch concurrency are separate. Two dedicated mix
 
 `needs-human-review` pauses only that problem. Read its progress, candidate, and proof map before a researcher-directed status change. Important auxiliary results and absent independent review do not alone justify that state.
 
-`solved-awaiting-human-verification` means the main claim has a complete candidate proof or decisive counterexample with all ten checks completed. It triggers a global hold. One agent's self-check still supports at most `proof-draft`; resuming or completing the queue item does not itself create `human-verified` evidence.
+`solved-awaiting-human-verification` means the main claim has a complete candidate proof or decisive counterexample with all ten checks completed. The project stays held; unrelated authorized research may proceed. One agent's self-check still supports at most `proof-draft`; resuming or completing the queue item does not itself create `human-verified` evidence.
 
 `set-status` accepts only `queued`, `pushing`, `paused`, `blocked`, and `completed`. Research-return states such as `needs-human-review` and `solved-awaiting-human-verification` go through V2 ROUND_RESULT validation, or the root writer in manual/compatibility rounds. Check subcommand `--help` before suggesting a command; not every table entry is a CLI argument.
 
@@ -196,7 +196,7 @@ Problem-level concurrency and branch concurrency are separate. Two dedicated mix
 Global `runner.toml`:
 
 - `model`: an explicit available model, or empty to use the CLI default.
-- `reasoning_effort`, `[phase_effort]`, and optional `[phase_model]`: actual overrides can differ from built-in defaults. The synchronized research effort is medium; first decisions and strategy reviews use high. Triage/audit/stuck-escalation use high and critical-audit uses xhigh. Check your account's supported models.
+- `reasoning_effort`, `[phase_effort]`, and optional `[phase_model]`: actual overrides can differ from built-in defaults. Research defaults to high; explicit model/effort choices survive first-step and strategy decisions. Triage/audit/stuck-escalation use high and critical-audit uses xhigh. Check your account's supported models.
 - `phase`: the current phase, optionally overridden per item.
 - `research_task_version = 1`: persistent tasks for new ordinary V2 and mixed-isolated runs. V2 also accepts structured route changes. Mixed integration supplies a task in RESULT for runner sealing and saving, without extra calls. Old START=0 rounds retain their protocol.
 - `runtime_version = 2`: packets and structured closing for ordinary rounds; mixed-isolated retains compatibility closing.
@@ -207,6 +207,7 @@ Global `runner.toml`:
 - `information_mode`: `offline`, `connected`, or `mixed-isolated`; empty uses `web_search` for compatibility.
 - `web_search`: false removes search and requires agents to ignore external literature in references/project files; true permits connected checks. Blind exploration is not a mandatory prerequisite for connected research.
 - `max_consecutive_runtime_failures`: failure threshold.
+- `global_pause = true`: durable operator pause at a round boundary. `candidate_hold_scope = "global"` restores the legacy all-project candidate hold.
 - `codex_path`: absolute executable path, needed only if Codex is absent from `PATH`.
 
 Per-item `items/<slug>/config.toml`:
@@ -217,6 +218,8 @@ Per-item `items/<slug>/config.toml`:
 - `stagnation_rounds_before_blocked`: required consecutive renewed-exploration rounds without a new mechanism after all current families fail. `0` forbids automatic stagnation blocking.
 - `information_mode`: optional override; empty inherits the global setting.
 - `project_path`: existing workspace-relative project under `projects/`; empty uses `projects/conjecture-<slug>/`. Only missing structure is initialized.
+- `context_strategy`: continue, independent or auto. In auto, ordinary research may return `"next_context": "independent"` for its next scheduled call, including after a useful local result. Repeated work can also trigger a fresh reading. `--context independent` requests it directly.
+- `depends_on`: optional explicit queue slugs whose complete candidates hold this item.
 - `priority`: scheduling order.
 - `max_attempts`: cumulative executions, not completed mathematical tasks. A mixed execution may contain three calls.
 

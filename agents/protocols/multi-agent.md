@@ -1,5 +1,7 @@
 # Authorized multi-agent research
 
+The root allocates up to five children within the authorized session limit. Children do not spawn descendants.
+
 ## Dynamic search
 
 When the researcher requests sustained multi-agent work and orchestration is available, the root manages assignments dynamically:

@@ -19,7 +19,7 @@ Assess a scoped mathematical gap: obligations removed, premises added, and effec
 | Enabling or conditional result | Useful formula/reduction without closing the central gap | Test whether it helps the main problem |
 | Experimental signal | Floating-point, sampled, or uncertified computation | Reproduce, stress-test, or seek a rigorous certificate |
 | Reformulation | A new expression without demonstrated improvement in the original obligation | Test for a new mechanism |
-| Repetition | The same obstacle or rediscovered result/failure | Change mechanism at the repetition threshold |
+| Repetition | Rediscovered result or repeated failed derivation | Change mechanism at the repetition threshold |
 | Inconclusive | An attempted step without a justified conclusion | Keep the record without presenting it as progress |
 | Invalid dependency | An error in a premise | Freeze and repair or retract the affected branch |
 | Complete candidate | Claimed closure of all main-problem quantifiers | Follow certification; scripts cannot declare completion |
@@ -105,12 +105,12 @@ Sealing preserves existing versions. Correct a sealed record in a new assessment
 
 Absent independent REVIEW still means no independently reviewed advance or stagnation. A separate self-report window triggers `review-strategy` after either:
 
-- Two consecutive completed prospective steps at the same obstacle in the same task, including enabling-result, experimental-signal, and frontier-advance labels.
-- Three consecutive steps reporting only auxiliary results, computational leads, route exclusions, or inconclusive work.
+- Two explicit repeats at the same obstacle, or a replay of its mechanism without distinct derivation evidence and a remaining obligation.
+- Three consecutive auxiliary/inconclusive steps without a new evidenced derivation at the latest step.
 
 Failures, missing steps, unfinished/retrospective records, task changes, or ineligible categories interrupt the applicable window. Existing certification/route-change decisions take precedence. Changing the category alone does not reset the same-obstacle window. The next PLAN must reference a mechanism-comparison report; sealing binds its hash and resets the observation window.
 
-The comparison identifies the failure derivation, excluded scope, tested new mechanism, and a test linking it back to the original problem. Repeating that an estimate is missing is insufficient. Scripts check existence and hashes, not the adequacy of the mathematics. This feedback uses the existing decision step at high effort; it does not add independent reviews, paid calls, or whole-problem holds.
+The comparison identifies the failure derivation, excluded scope, tested new mechanism, and a test linking it back to the original problem. Repeating that an estimate is missing is insufficient. Scripts check existence and hashes, not the adequacy of the mathematics. This feedback uses the existing decision step at its resolved effort; it does not add independent reviews, paid calls, or whole-problem holds.
 
 With task-enabled ordinary V2 or mixed-isolated runs, the same objective persists across calls. Progress reports separate execution steps, self-reported accepted tasks, exhausted routes, and unfinished tasks. Check acceptance claims against evidence; certification and completion boundaries remain unchanged. See the [runtime guide](runtime-v2-guide.md).
 

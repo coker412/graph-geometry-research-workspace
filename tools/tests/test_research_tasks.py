@@ -22,12 +22,15 @@ class ResearchTaskTest(unittest.TestCase):
     def step(self, number=1, review=False):
         self.f.directory = self.project / f'.runtime/rounds/attempt-{number:08d}'
         self.assessment = progress.prepare(self.project, self.f.directory.name, number,
-            research_task_version=1, problem_sha256=runtime.digest(self.f.snapshot / 'problem.md'))
+            research_task_version=1, problem_sha256=runtime.digest(self.f.snapshot / 'problem.md'), choose_task=True)
         plan = progress.read(self.assessment / 'PLAN.json')
         plan.update(author_id='author', family_id='uniform-bound', obstacle_id='endpoint',
                     mechanism='rescale and test boundary', gap_before='endpoint uniformity',
                     acceptance_test='bound independent of epsilon')
-        if not plan['research_task']['objective']:
+        if not plan['research_task']:
+            start = progress.read(self.assessment / 'START.json')
+            plan['research_task'] = {'id': start['research_task']['id']}
+        elif not plan['research_task']['objective']:
             plan['research_task'].update(objective='Uniform bound including endpoints',
                                         acceptance='Derive a bound independent of epsilon under original assumptions')
         if review:
@@ -63,6 +66,8 @@ class ResearchTaskTest(unittest.TestCase):
         self.apply(first)
         second = self.step(2)
         self.assertEqual(first['research_task']['id'], second['research_task']['id'])
+        start = progress.read(self.assessment / 'START.json')
+        self.assertEqual(runtime.tasks.frozen_plan(self.project, self.assessment.name), start['research_task'])
         self.apply(second)
         state = progress.summary(self.project)
         self.assertEqual(state['research_tasks']['active']['steps'], 2)
@@ -76,11 +81,121 @@ class ResearchTaskTest(unittest.TestCase):
         plan = progress.read(self.assessment / 'PLAN.json')
         start = progress.read(self.assessment / 'START.json')
         for key in ('objective', 'acceptance', 'id', 'problem_sha256'):
-            changed = copy.deepcopy(plan)
+            changed = {**plan, 'research_task': start['research_task'].copy()}
             changed['research_task'][key] = 'interior only'
             with self.subTest(key=key), self.assertRaises(ValueError):
                 runtime.tasks.validate_plan(changed, start)
         self.assertEqual(second['research_task']['id'], 'attempt-00000001')
+
+    def test_productive_route_can_be_replaced_before_work_and_request_one_fresh_call(self):
+        f = self.f
+        original = f.item['dir'] / 'problem.md'
+        statement = ('For 0 < e <= 1 set I(e)=integral_0^1 (x+e)^(-1/2) dx. '
+                     'Prove I(e)<=2 and find the sharp C in 2-I(e)<=C sqrt(e).')
+        original.write_text(statement)
+        config = {**f.config, 'context_strategy': 'auto',
+                  'call_overrides': {'model': 'chosen-model', 'reasoning_effort': 'xhigh'}}
+        old_objective = 'Bound the integrand uniformly up to x=0'
+        reason = 'Pointwise control diverges at zero; the original target concerns its integral.'
+        plans = []
+        def process(command, cwd, event_log, timeout):
+            self.assertIn('chosen-model', command)
+            self.assertIn('model_reasoning_effort="xhigh"', command)
+            self.assertNotIn('--search', command)
+            if cwd != self.project:
+                self.assertEqual(len(plans), 2)
+                self.assertIn(statement, command[-1])
+                self.assertNotIn(old_objective, command[-1])
+                self.assertNotIn(reason, command[-1])
+                output = fixture.Path(command[command.index('--output-last-message') + 1])
+                runtime.write_json(output, dict(derivation='At x=0 the value is 1/sqrt(e).', main_candidate=False))
+                return dict(return_code=0, timed_out=False, model_calls=1)
+            directory = max((cwd / '.runtime/rounds').iterdir())
+            assessment = progress.round_dir(cwd, directory.name)
+            start = progress.read(assessment / 'START.json')
+            plan = progress.read(assessment / 'PLAN.json')
+            task = plan['research_task']
+            packet = (directory / 'RESEARCH_PACKET.md').read_text()
+            if plans:
+                self.assertTrue(start['can_replace_task'])
+                self.assertEqual(task, {})
+                self.assertEqual(start['research_task'], plans[0])
+                self.assertLess(packet.index(statement), packet.index(old_objective))
+                self.assertIn('replace_task_reason', packet)
+                task.update(id=directory.name, problem_sha256=start['research_task']['problem_sha256'],
+                            objective='Bound I(e) by integration',
+                            acceptance='Uniform bound 2 for all positive e <= 1')
+                plan['replace_task_reason'] = reason
+                for invalid in [{'id': plans[0]['id']}, {'problem_sha256': 'changed'},
+                                {'objective': old_objective, 'acceptance': plans[0]['acceptance']}]:
+                    with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                        runtime.tasks.validate_plan({**plan, 'research_task': {**task, **invalid}}, start)
+                with self.assertRaises(ValueError):
+                    runtime.tasks.validate_plan(plan, {**start, 'can_replace_task': False})
+                mechanism = 'Integrate first'
+                derivation = 'I(e)=2(sqrt(1+e)-sqrt(e))=2/(sqrt(1+e)+sqrt(e))<=2.'
+                remaining = 'Find the sharp rate constant'
+            else:
+                task.update(objective=old_objective, acceptance='An upper bound independent of e and x')
+                mechanism = 'Pointwise estimate'
+                derivation = 'For x>=1/4, (x+e)^(-1/2)<=2. This estimate omits x<1/4.'
+                remaining = 'Extend the pointwise estimate to zero'
+            plans.append(task.copy())
+            plan.update(author_id='author', family_id=mechanism, obstacle_id='endpoint', mechanism=mechanism,
+                        gap_before='uniformity near zero', acceptance_test=task['acceptance'])
+            runtime.write_json(assessment / 'PLAN.json', plan)
+            progress.seal_plan(cwd, assessment)
+            note = cwd / 'notes' / (directory.name + '.md')
+            note.write_text(derivation)
+            ref = str(note.relative_to(cwd))
+            result = dict(schema_version=1, round_id=directory.name,
+                packet_sha256=runtime.digest(directory / 'RESEARCH_PACKET.md'),
+                round_status='progress', queue_status='pushing', summary=derivation, checks=derivation,
+                active_gap=remaining, next_target=remaining, acceptance='Verify in the original range',
+                new_claims=[], evidence=[dict(file=ref, start=1, end=1, sha256=runtime.digest(note),
+                                              purpose=mechanism, source='internal-offline')],
+                progress=dict(claimed_kind='enabling-result', main_problem_effect=derivation,
+                              scope_limitations=remaining, evidence_level='partial-result'),
+                research_task=dict(id=task['id'], step_outcome='auxiliary', close_reason='continue',
+                                   bridge_evidence=[ref], remaining_obligations=[remaining]))
+            if len(plans) == 2:
+                result.update(next_context='independent')
+                result['research_task'].update(close_reason='acceptance-met', step_outcome='target-resolved',
+                                               remaining_obligations=[], acceptance_evidence=[ref])
+            runtime.write_json(directory / 'ROUND_RESULT.json', result)
+            return dict(return_code=0, timed_out=False, model_calls=1)
+
+        with mock.patch.object(fixture.queue, 'run_codex_process', side_effect=process) as calls:
+            for _ in range(2):
+                self.assertEqual(fixture.queue.execute_attempt(f.item, config), 0)
+            state = runtime.tasks.read(self.project, runtime.tasks.TASK_FILE)
+            old = state['superseded']
+            self.assertEqual(old['contract'], plans[0])
+            self.assertEqual(old['remaining_obligations'], ['Extend the pointwise estimate to zero'])
+            self.assertEqual(old['revision_reason'], reason)
+            self.assertEqual(old['successor_id'], plans[1]['id'])
+            self.assertEqual(state['latest']['contract'], plans[1])
+            self.assertEqual(state['totals'], dict(steps=2, acceptance_reported=1, routes_exhausted=0))
+            self.assertEqual(original.read_text(), statement)
+            self.assertIn('建议目标', (self.project / 'CURRENT_STATE.md').read_text())
+            self.assertEqual(calls.call_count, 2)
+            self.assertNotIn('progress_import_error', fixture.queue.read_runtime_state('sample'))
+            self.assertEqual(progress.summary(self.project)['latest']['status'], 'self-report')
+            for mode, phase in [('mixed-isolated', 'research'), ('offline', 'audit')]:
+                self.assertEqual(fixture.queue.research_context({**config, 'phase': phase}, f.item,
+                                 mode, None, self.project), 'continue')
+            self.assertEqual(fixture.queue.research_context({**config, 'context_strategy': 'continue'},
+                             f.item, 'offline', None, self.project), 'continue')
+            original.write_text(statement + ' Revised scope.')
+            self.assertEqual(fixture.queue.research_context(config, f.item, 'offline', None, self.project), 'continue')
+            original.write_text(statement)
+            self.assertEqual(fixture.queue.execute_attempt(f.item, config), 0)
+            self.assertEqual(calls.call_count, 3)
+        manifest = runtime.working_manifest(self.project)
+        self.assertNotIn('next_independent', manifest)
+        self.assertEqual(len(manifest['pending_explorations']), 1)
+        self.assertEqual(fixture.queue.read_runtime_state('sample')['last_telemetry']['model_calls'], 1)
+        self.assertEqual(state, runtime.tasks.read(self.project, runtime.tasks.TASK_FILE))
 
     def test_auxiliary_cannot_close_task_and_must_have_bridge(self):
         value = self.step()
@@ -123,6 +238,55 @@ class ResearchTaskTest(unittest.TestCase):
         self.assertIsNotNone(progress.summary(self.project)['research_tasks']['active'])
         self.assertEqual(self.step(2)['research_task']['id'], value['research_task']['id'])
 
+    def test_supersession_preserves_obligations_without_success_or_exhaustion(self):
+        first = self.step()
+        original = (self.f.snapshot / 'problem.md').read_bytes()
+        first['research_task'].update(close_reason='superseded',
+            revision_reason='The endpoint estimate is stronger than the integral target.',
+            successor=dict(objective='Control the integral', acceptance='Bound the original integral uniformly'))
+        self.apply(first)
+        state = runtime.tasks.read(self.project,runtime.tasks.TASK_FILE)
+        old = state['superseded']
+        self.assertEqual(old['contract']['acceptance'], 'Derive a bound independent of epsilon under original assumptions')
+        self.assertEqual(old['remaining_obligations'], ['Endpoint uniformity'])
+        self.assertEqual(old['successor_id'],state['active']['contract']['id'])
+        self.assertEqual(self.step(2)['research_task']['id'],old['successor_id'])
+        self.assertEqual(state['totals'],dict(steps=1,acceptance_reported=0,routes_exhausted=0))
+        self.assertEqual((self.f.snapshot / 'problem.md').read_bytes(),original)
+
+    def test_authorized_statement_revision_gets_a_new_task_and_immutable_source(self):
+        self.apply(self.step())
+        old = runtime.tasks.read(self.project,runtime.tasks.TASK_FILE)['active']
+        (self.f.item['dir'] / 'effective-problem.md').write_text('Use area one, confirmed by the researcher on revision 2.')
+        snapshot = fixture.queue.create_input_snapshot(self.f.item,self.project)
+        problem = fixture.queue.effective_problem(snapshot)
+        rd = 'revised-problem'
+        assessment = progress.prepare(self.project,rd,2,research_task_version=1,
+            problem_sha256=runtime.digest(problem),revision_source=str(problem.relative_to(self.project)))
+        start = progress.read(assessment/'START.json')
+        self.assertEqual(start['revised_task'],old)
+        self.assertEqual(start['research_task']['id'],rd)
+        plan = progress.read(assessment/'PLAN.json')
+        plan.update(author_id='author',family_id='integral',obstacle_id='area',mechanism='integrate',
+                    gap_before='constant unknown',acceptance_test='bound integral')
+        plan['research_task'].update(objective='Use confirmed area one', acceptance='Uniform bound')
+        runtime.write_json(assessment/'PLAN.json',plan)
+        progress.seal_plan(self.project,assessment)
+        self.f.directory = self.project / '.runtime/rounds' / rd
+        packet, meta = runtime.compile_packet(self.f.root,self.project,problem,self.f.config,self.f.item,'offline')
+        runtime.prepare_round(self.project,self.f.directory,packet,meta)
+        result = self.f.result()
+        result.update(new_claims=[], progress=dict(claimed_kind='inconclusive',main_problem_effect='Checked area',
+            scope_limitations='Bound open',evidence_level='partial-result'), research_task=dict(id=rd,
+            close_reason='continue',step_outcome='auxiliary',remaining_obligations=['uniform bound'],
+            bridge_evidence=['notes/lemma.md']))
+        self.f.save(result)
+        runtime.apply_result(self.project,self.f.directory)
+        state = runtime.tasks.read(self.project,runtime.tasks.TASK_FILE)
+        self.assertEqual(state['superseded']['contract'], old['contract'])
+        self.assertEqual(state['superseded']['revision_reason'],start['revision_source'])
+        self.assertEqual(state['active']['contract']['problem_sha256'],runtime.digest(problem))
+
     def test_missing_or_upgraded_progress_rejected_before_commit(self):
         value = self.step()
         for metadata in (None, {}, {**value['progress'], 'evidence_level': 'agent-verified'},
@@ -131,6 +295,22 @@ class ResearchTaskTest(unittest.TestCase):
             with self.subTest(metadata=metadata), self.assertRaises(ValueError):
                 runtime.validate_result(self.project, self.f.directory, changed)
         self.assertFalse((self.f.directory / 'COMMIT.json').exists())
+
+    def test_old_full_task_plan_remains_readable_and_new_start_is_bound(self):
+        first = self.step()
+        lock = self.assessment / 'PLAN.lock.json'
+        old_lock = progress.read(lock)
+        del old_lock['start_sha256']  # Existing v1 packets sealed before task selection was introduced.
+        runtime.write_json(lock, old_lock)
+        self.apply(first)
+        self.step(2)
+        current = self.assessment / 'START.json'
+        start = progress.read(current)
+        self.assertTrue(start['can_replace_task'])
+        start['research_task']['acceptance'] = 'A weaker test added after sealing'
+        runtime.write_json(current, start)
+        with self.assertRaisesRegex(ValueError, 'START differs'):
+            runtime.tasks.frozen_plan(self.project, self.assessment.name)
 
     def test_changed_sealed_plan_and_strategy_evidence_rejected(self):
         value = self.step(review=True)
@@ -220,7 +400,9 @@ class ResearchTaskTest(unittest.TestCase):
         runtime.write_json(self.project / runtime.tasks.ROUTE_FILE, dict(routes=routes))
         preview, meta = runtime.tasks.route_preview(self.project, 'offline', 2200)
         self.assertLessEqual(len(preview.encode()), 2200)
-        self.assertEqual(meta['displayed_ids'][0], 'R11')
+        self.assertEqual(meta['displayed_ids'][0], 'R0')
+        _, relevant = runtime.tasks.route_preview(self.project, 'offline', 2200, mentioned={'R9'})
+        self.assertEqual(relevant['displayed_ids'][0], 'R9')
         self.assertGreater(meta['omitted'], 0)
         for line in preview.splitlines():
             if line.startswith('{'):
@@ -337,6 +519,23 @@ class SchedulingSignalTest(unittest.TestCase):
         value = progress.self_report_signal(self.rows())
         self.assertEqual(value['action'], 'review-strategy')
         self.assertFalse(value['automatic_pause'])
+
+    def test_concrete_derivation_at_same_obstacle_keeps_method_and_auto_is_optional(self):
+        rows = self.rows()
+        for i,row in enumerate(rows):
+            row.update(claimed_kind='frontier-advance', mechanism='rescale', remaining='endpoint',
+                       derivation_hashes=[str(i)])
+        report = dict(decision={'action':'assess'}, scheduling=progress.self_report_signal(rows))
+        with fixture.tempfile.TemporaryDirectory() as directory:
+            project = fixture.Path(directory)
+            cfg = {'phase':'research', 'context_strategy':'auto'}
+            self.assertIsNone(report['scheduling']['action'])
+            self.assertEqual(fixture.queue.research_context(cfg,{},'offline',report,project),'continue')
+            rows[-1]['derivation_hashes'] = rows[0]['derivation_hashes']
+            report['scheduling'] = progress.self_report_signal(rows)
+            self.assertEqual(fixture.queue.research_context(cfg,{},'offline',report,project),'independent')
+            self.assertEqual(fixture.queue.research_context({**cfg,'context_strategy':'continue'}, {},
+                             'offline', report, project),'continue')
 
     def test_failure_gap_inflight_and_retrospective_break_window(self):
         for updates in ({'status': 'execution-error'}, {'attempt': 7}, {'finished': False},

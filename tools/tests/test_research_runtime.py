@@ -70,12 +70,251 @@ class RuntimeTest(unittest.TestCase):
     def save(self, result):
         runtime.write_json(self.directory / 'ROUND_RESULT.json', result)
 
+    def test_selection_reaches_first_call_and_mixed_lane_argv(self):
+        item = {**self.item, 'config': {'model': 'item-model', 'reasoning_effort': 'medium'}}
+        cfg = {'phase_effort': {'research': 'high'}, 'model': 'global-model',
+               'codex_path': '/bin/true'}
+        for effort, source in [('xhigh', 'call'), ('medium', 'item')]:
+            argv = []
+            overrides = {'reasoning_effort': effort, 'model': 'call-model'} if source == 'call' else {}
+            config = {**cfg, 'call_overrides': overrides}
+            def collect(command, cwd, log, timeout):
+                argv.append(command)
+                return dict(return_code=1, timed_out=False)
+            with mock.patch.object(queue, 'run_codex_process', side_effect=collect):
+                queue.execute_attempt(item, config)
+            self.assertEqual(len(argv), 1)
+            self.assertIn(f'model_reasoning_effort="{effort}"', argv[0])
+            self.assertEqual(argv[0][argv[0].index('-m') + 1], overrides.get('model', 'item-model'))
+            self.assertEqual(queue.read_runtime_state('sample')['last_telemetry']['selection_sources']['model'], source)
+            # All three lanes also receive the selection on a first decision.
+            with mock.patch.object(queue, 'read_runtime_state', return_value={'attempts': 0}), \
+                    mock.patch.object(queue, 'codex_command', wraps=queue.codex_command) as calls:
+                queue.execute_attempt({**item, 'information_mode': 'mixed-isolated'}, config, dry_run=True)
+            self.assertEqual(len(calls.call_args_list), 3)
+            for call in calls.call_args_list:
+                self.assertEqual(call.args[0]['reasoning_effort'], effort)
+                self.assertEqual(call.args[0]['model'], overrides.get('model', 'item-model'))
+        phase_settings = {'phase_effort': {'research': 'medium', 'audit': 'xhigh'}}
+        base = runtime.phase_config(phase_settings, {}, decision=True)
+        self.assertEqual(base['reasoning_effort'], 'medium')
+        self.assertEqual(runtime.phase_config(base, {}, phase='literature')['reasoning_effort'], 'medium')
+        self.assertEqual(runtime.phase_config(base, {}, phase='audit')['reasoning_effort'], 'xhigh')
+        implicit = runtime.phase_config({'phase': 'experiment'}, {}, decision=True)
+        self.assertEqual(implicit['selection_sources']['reasoning_effort'], 'built-in')
+        self.assertEqual(implicit['reasoning_effort'], 'high')
+        self.assertIsNotNone(implicit['default_adjustment'])
+
+    def test_independent_launch_save_compare_and_visibility(self):
+        old = 'OLD_ROUTE_XQ83'
+        original = self.item['dir'] / 'problem.md'
+        original.write_text('Obsolete scope, ' + old)
+        effective = original.with_name('effective-problem.md')
+        effective.write_text('For each closed surface, assume AREA_ONE_CONFIRMED. Keep all quantifiers.\n')
+        snapshot = queue.create_input_snapshot(self.item, self.project)
+        legacy_prompt = queue.build_prompt(self.item, self.project, snapshot, web_search=False)
+        self.assertIn('指向的 effective-problem.md', legacy_prompt)
+        self.assertNotIn('先执行 CURRENT_STATE.md 的下一有界目标', legacy_prompt)
+        for path in (self.root / 'AGENTS.md', self.project / 'AGENTS.override.md',
+                     self.project / 'CURRENT_STATE.md', self.project / 'notes/candidate.md'):
+            with path.open('a') as handle:
+                handle.write('\n' + old + '_' + path.name + '\n')
+        task_path = self.project / runtime.tasks.TASK_FILE
+        runtime.write_json(task_path, {'active': {'contract': {'id': 'historical',
+            'objective': old, 'acceptance': old, 'problem_sha256': runtime.digest(original)}}})
+        runtime.write_json(self.project / runtime.tasks.ROUTE_FILE, {'routes': {
+            'old': {'mechanism': old, 'evidence_slices': [{'source': 'internal-offline'}]}}})
+        saved = {p: p.read_bytes() for p in (task_path, self.project / 'notes/candidate.md',
+                                              self.project / 'proof-map.md', self.project / 'verification-ledger.md')}
+        # Real child process and real cwd/argv, with a local executable in place of Codex.
+        script = self.root / 'fixture-cli'
+        script.write_text(f"""#!{sys.executable}
+import json, pathlib, sys
+cwd = pathlib.Path.cwd()
+assert not list(cwd.iterdir()) and sys.stdin.read() == ''
+assert not any((d / name).exists() for d in (cwd, *cwd.parents) for name in ('AGENTS.md','AGENTS.override.md'))
+assert sys.argv[sys.argv.index('-C')+1] == str(cwd)
+assert sys.argv[sys.argv.index('-s')+1] == 'read-only'
+assert '--ephemeral' in sys.argv and '--search' not in sys.argv and 'web_search="disabled"' in sys.argv
+assert 'AREA_ONE_CONFIRMED' in sys.argv[-1] and {old!r} not in sys.argv[-1]
+assert {old!r} in pathlib.Path({str(self.project / 'notes/candidate.md')!r}).read_text()
+pathlib.Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text(json.dumps(
+    dict(derivation='Since area is one, the constant function has squared L2 norm one.', main_candidate=False)))
+print(json.dumps(dict(type='turn.completed', usage=dict(input_tokens=100,output_tokens=20))))
+""")
+        script.chmod(0o755)
+        config = {**self.config, 'codex_path': str(script), 'research_task_version': 1,
+                  'call_overrides': {'context_strategy': 'independent'}}
+        self.assertEqual(queue.execute_attempt(self.item, config), 0)
+        state = queue.read_runtime_state('sample')
+        self.assertEqual(state['attempts'], 1)
+        telemetry = state['last_telemetry']
+        self.assertEqual(telemetry['model_calls'], 1)
+        self.assertEqual(telemetry['usage']['input_tokens'], 100)
+        self.assertGreaterEqual(telemetry['duration_seconds'], 0)
+        self.assertFalse((self.project / 'notes/progress-assessment').exists())
+        self.assertEqual(saved, {p: p.read_bytes() for p in saved})
+        pending = runtime.working_manifest(self.project)['pending_explorations'][0]
+        result, bound = runtime.committed_result(self.project, pending['round_id'])
+        self.assertEqual(bound, pending['sha256'])
+        self.assertEqual(result['new_claims'], [])
+        self.assertIn('L2 norm', result['derivation'])
+        normal, meta = runtime.compile_packet(self.root, self.project, effective,
+            {**self.config, 'research_task_version': 1}, self.item, 'offline')
+        self.assertIn(old, normal)
+        self.assertIn('AREA_ONE_CONFIRMED', normal)
+        self.assertIn('Compare saved exploration', normal)
+        self.assertEqual(meta['comparison'], pending)
+        self.assertEqual(telemetry['packet']['problem_sha256'], runtime.digest(effective))
+
+    def test_comparison_uses_bound_claims_and_scoped_failure_evidence(self):
+        self.prepare()
+        first = self.result()
+        self.save(first)
+        runtime.apply_result(self.project, self.directory)
+        # A blocked analogy and an actually eliminated construction are different records.
+        route = dict(mechanism='constant-function test', scope='only constant functions',
+                     reopening_condition='a nonconstant function', evidence_slices=first['evidence'])
+        runtime.write_json(self.project / runtime.tasks.ROUTE_FILE, {'routes': {
+            'constant': {**route, 'status': 'eliminated'}, 'word-failure': {**route, 'status': 'blocked'}}})
+        self.directory = self.directory.with_name('fresh')
+        packet, meta = runtime.compile_packet(self.root, self.project, self.snapshot / 'problem.md',
+                         {**self.config, 'context_strategy': 'independent'}, self.item, 'offline')
+        runtime.prepare_round(self.project, self.directory, packet, meta)
+        self.save(dict(schema_version=1, round_id='fresh', packet_sha256=meta['packet_sha256'],
+                       round_status='independent-exploration', new_claims=[], evidence=[],
+                       main_candidate=False, information_mode='offline', problem_sha256=meta['problem_sha256'],
+                       derivation='For n=1, n squared is one.'))
+        runtime.apply_result(self.project, self.directory)
+        self.directory = self.directory.with_name('compare')
+        meta = self.prepare()
+        common = {**first, 'round_id': 'compare', 'packet_sha256': meta['packet_sha256'], 'new_claims': []}
+        def compare(outcome, ref, basis):
+            return {**common, 'round_status': 'no-progress' if outcome in {'duplicate','excluded'} else 'progress',
+                    'comparison': dict(round_id='fresh', outcome=outcome, reference=ref, basis=basis)}
+        for outcome, ref, basis in [('duplicate','N1','Both specialize to n=1.'),
+                                    ('excluded','constant','The function is constant on the whole domain.'),
+                                    ('distinct','notes/lemma.md','The new test function changes sign.')]:
+            runtime.validate_result(self.project, self.directory, compare(outcome, ref, basis))
+        with self.assertRaisesRegex(ValueError, 'scoped'):
+            runtime.validate_result(self.project, self.directory, compare('excluded','word-failure','It failed.'))
+        duplicate = compare('duplicate','N1','Same hypotheses and conclusion.')
+        with self.assertRaisesRegex(ValueError, 'duplicate comparison'):
+            runtime.validate_result(self.project, self.directory, {**duplicate,'new_claims': first['new_claims']})
+        with self.assertRaisesRegex(ValueError, 'repeated work cannot count'):
+            runtime.validate_result(self.project,self.directory,{**duplicate,'round_status':'progress'})
+        self.save(duplicate)
+        runtime.apply_result(self.project, self.directory)
+        self.assertEqual(runtime.working_manifest(self.project)['pending_explorations'], [])
+        self.assertEqual(runtime.recover_claim(self.project, 'N1', 'offline')[0], first['new_claims'][0])
+
+    def test_independent_full_candidate_holds_project_without_upgrading_evidence(self):
+        before = (self.project / 'verification-ledger.md').read_bytes()
+        def submit(command,cwd,event,timeout):
+            output = Path(command[command.index('--output-last-message') + 1])
+            runtime.write_json(output, {'derivation': 'A full candidate requiring audit.', 'main_candidate': True})
+            return dict(return_code=0,timed_out=False,model_calls=1)
+        with mock.patch.object(queue,'run_codex_process',side_effect=submit) as calls:
+            config = {**self.config,'call_overrides':{'context_strategy':'independent'}}
+            self.assertEqual(queue.execute_attempt(self.item,config),0)
+            self.assertEqual(queue.read_status('sample'),'needs-human-review')
+            self.assertNotEqual(queue.execute_attempt(self.item,config),0)
+            self.assertEqual(calls.call_count,1)
+        self.assertEqual((self.project/'verification-ledger.md').read_bytes(),before)
+
+    def test_changed_launch_contract_cannot_bypass_task_validation(self):
+        def process(command,project,event,timeout):
+            outcome = self.fake_process(command,project,event,timeout)
+            directory = next((project/'.runtime/rounds').iterdir())
+            packet = runtime.read_json(directory/'PACKET.json')
+            runtime.write_json(directory/'PACKET.json', {**packet,'research_task_version':0})
+            return outcome
+        with mock.patch.object(queue,'run_codex_process',side_effect=process):
+            self.assertEqual(queue.execute_attempt(self.item,{**self.config,'research_task_version':1}),1)
+        self.assertEqual(queue.read_status('sample'),'needs-human-review')
+        self.assertFalse(list((self.project/'.runtime/rounds').glob('*/APPLIED.json')))
+
+    def test_natural_intent_and_source_mode(self):
+        for cue in ('重新想', '换个思路', '不要受之前路线限制', '从原问题重新开始', '这些内容一直在重复'):
+            args = queue.build_parser().parse_args(['packet','--slug','sample','--context',cue])
+            selected = {**self.config, 'call_overrides': queue.call_overrides(args)}
+            self.assertEqual(queue.research_context(selected,self.item,'offline',None,self.project),'independent')
+        source = self.item['dir']
+        (source / 'starting').mkdir()
+        (source / 'starting/definition.md').write_text('USER_REQUIRED_DEFINITION')
+        (source / 'references').mkdir(exist_ok=True)
+        (source / 'references/external.md').write_text('CONNECTED_SOURCE')
+        item = {**self.item, 'config': {'starting_files': ['starting/definition.md']}}
+        snap = queue.create_input_snapshot(item, self.project)
+        config = {**self.config, 'context_strategy': 'independent'}
+        for mode in ('offline', 'connected'):
+            text, meta = runtime.compile_packet(self.root,self.project,snap/'problem.md',config,item,mode)
+            self.assertIn('USER_REQUIRED_DEFINITION', text)
+            self.assertNotIn('CONNECTED_SOURCE', text)
+            self.assertEqual(meta['information_mode'], mode)
+        item['config']['starting_files'] = ['references/external.md']
+        with self.assertRaisesRegex(ValueError,'permitted'):
+            runtime.compile_packet(self.root,self.project,snap/'problem.md',config,item,'offline')
+        with self.assertRaisesRegex(ValueError, 'ordinary V2'):
+            queue.research_context(config,self.item,'mixed-isolated',None,self.project)
+
+    def test_unchanged_frontier_retains_index_and_working_evidence(self):
+        queue.write_status('sample','pushing')
+        self.prepare()
+        result = self.result()
+        self.save(result)
+        runtime.apply_result(self.project, self.directory)
+        state = (self.project / 'CURRENT_STATE.md').read_bytes()
+        manifest = runtime.working_manifest(self.project)
+        self.directory = self.directory.with_name('unchanged')
+        meta = self.prepare()
+        self.save({**result, 'round_id':'unchanged','packet_sha256': meta['packet_sha256'],
+            'round_status':'no-progress','frontier_unchanged':True,'new_claims':[], 'evidence':[],
+            'new_gaps':[], 'closed_gaps':[]})
+        record = runtime.apply_result(self.project,self.directory)
+        self.assertEqual(set(record['files']), {'progress.md'})
+        self.assertEqual((self.project / 'CURRENT_STATE.md').read_bytes(),state)
+        self.assertEqual(runtime.working_manifest(self.project),manifest)
+
+    def test_three_round_claim_recovery_and_explicit_retirement(self):
+        self.prepare()
+        value = self.result()
+        self.save(value)
+        runtime.apply_result(self.project, self.directory)
+        self.directory = self.directory.with_name('round-two')
+        self.prepare()
+        self.save({**value, 'round_id': self.directory.name, 'packet_sha256':
+            runtime.read_json(self.directory / 'PACKET.json')['packet_sha256'], 'evidence': [], 'new_claims': []})
+        runtime.apply_result(self.project, self.directory)
+        self.assertEqual(runtime.working_manifest(self.project)['evidence'], [])
+        item = {**self.item, 'config': {'use_claims': ['N1']}}
+        def recover():
+            return runtime.compile_packet(self.root, self.project, self.snapshot / 'problem.md',
+                                          self.config, item, 'offline')
+        packet, meta = recover()
+        self.assertIn('Direct multiplication.', packet)
+        self.assertIn('n = 1', packet)
+        self.assertEqual(runtime.recover_claim(self.project, 'N1', 'offline'), (value['new_claims'][0], value['evidence']))
+        self.assertEqual(meta['evidence'][0]['sha256'], value['evidence'][0]['sha256'])
+        path = self.project / 'notes/lemma.md'
+        path.write_text('changed outside the writer')
+        with self.assertRaisesRegex(ValueError, 'stale evidence'):
+            recover()
+        with (self.project / 'verification-ledger.md').open('a') as ledger:
+            ledger.write('\nClaim status: N1 withdrawn after checking the normalization.\n')
+        with self.assertRaisesRegex(ValueError, 'withdrawn'):
+            recover()
+        path.write_text('# Lemma\nAssume n = 1. Then n squared = 1.\nDirect multiplication.\n')
+        runtime.write_json(self.project/'.runtime/evidence.json', {'evidence': value['evidence']})
+        historical, _ = runtime.compile_packet(self.root,self.project,self.snapshot/'problem.md',
+                                               self.config,self.item,'offline')
+        self.assertIn('Claim N1 is withdrawn', historical)
+
     def test_phase_routing_and_explicit_escalation(self):
         for phase, (effort, _) in runtime.PHASES.items():
             actual = runtime.phase_config({'phase': phase}, {})
             self.assertEqual(actual['reasoning_effort'], effort)
-        with self.assertRaises(ValueError):
-            runtime.phase_config({'reasoning_effort': 'xhigh'}, {})
+        self.assertEqual(runtime.phase_config({'reasoning_effort': 'xhigh'}, {})['reasoning_effort'], 'xhigh')
         self.assertEqual(runtime.phase_config({}, {'config': {'phase': 'experiment'}})['phase'], 'experiment')
         with self.assertRaises(ValueError):
             runtime.phase_config({}, {'config': {'phase': 'invalid'}})
@@ -493,7 +732,7 @@ class RuntimeTest(unittest.TestCase):
                 main_problem_effect='n=1 case only', scope_limitations='n=1', evidence_level='proof-draft')
             runtime.write_json(directory / 'ROUND_RESULT.json', value)
             packet = (directory / 'RESEARCH_PACKET.md').read_text()
-            self.assertIn('不重复填写 RESULT.json', packet)
+            self.assertIn('Record your result once', packet)
             return outcome
         with mock.patch.object(queue, 'run_codex_process', side_effect=process) as model:
             self.assertEqual(queue.execute_attempt(self.item, self.config), 0)

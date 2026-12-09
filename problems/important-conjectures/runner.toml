@@ -4,10 +4,13 @@ session_name = "important_conjectures"
 # Explicit models keep isolated branches independent of temporary CLI defaults.
 # Replace them with models available to your account if needed.
 model = "gpt-6-astra"
-reasoning_effort = "medium"
+reasoning_effort = "high"
 runtime_version = 2
 research_task_version = 1
 phase = "research"
+context_strategy = "auto"  # continue disables automatic fresh-context selection
+candidate_hold_scope = "project"  # global restores the old cross-project hold
+global_pause = false
 
 # Per-call timeout in minutes; 0 disables it.
 attempt_timeout_minutes = 90
@@ -33,7 +36,7 @@ stuck-escalation = "gpt-6-astra"
 
 [phase_effort]
 triage = "high"
-research = "medium"
+research = "high"
 experiment = "medium"
 literature = "medium"
 audit = "high"

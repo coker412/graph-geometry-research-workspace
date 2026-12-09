@@ -27,4 +27,6 @@ max_attempts = 0
 
 # Optional phase override; otherwise inherit runner.toml.
 # phase = "research"
-# Only critical-audit / stuck-escalation allow xhigh.
+# model = "your-model-id"
+# reasoning_effort = "xhigh"
+# context_strategy = "continue"  # or independent, auto (requested fresh reading or repeated work)

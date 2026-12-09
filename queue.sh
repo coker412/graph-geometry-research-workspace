@@ -16,7 +16,9 @@ Conjecture queue (run from the workspace root)
   ./queue.sh list                       List registered problems
   ./queue.sh doctor [--slug NAME]        Read-only health check
   ./queue.sh set-status NAME STATUS     Apply a researcher-directed status
-  ./queue.sh packet --slug NAME         Preview packet size and evidence
+  ./queue.sh packet --slug NAME [--context continue|independent|auto] [--content]
+  ./queue.sh once --slug NAME --context independent [--model ID] [--effort xhigh]
+  ./queue.sh claim --slug NAME ID       Retrieve a claim with its original evidence
   ./queue.sh usage [--slug NAME]         Show recorded token usage
   ./queue.sh progress [--slug NAME]      Show assessments and route advice
   ./queue.sh state-init [--slug NAME]    Add missing recovery state
@@ -43,7 +45,7 @@ case "$command_name" in
     "$QUEUE" list
     exec "$QUEUE" run --dry-run
     ;;
-  start|status|stop|state-init|state-audit|progress|packet|usage|doctor|list|set-status)
+  start|status|stop|state-init|state-audit|progress|packet|claim|usage|doctor|list|set-status)
     shift
     exec "$QUEUE" "$command_name" "$@"
     ;;

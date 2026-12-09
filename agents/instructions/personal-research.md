@@ -50,7 +50,7 @@ The source workflow recorded official model guidance on 2026-09-14: GPT-6 Astra 
 
 Use an available strong reasoning model for difficult derivations and critical audits; prefer local scripts for organization, formatting, and mechanical checks. Decide on smaller models from measured savings and rework, not branding or confidence.
 
-Built-in phase defaults and runner.toml overrides differ. The synchronized research setting is medium; first decisions and triggered strategy reviews are high; audit is high; critical-audit is xhigh; stuck-escalation is high. This is a local policy, not an official capability ceiling. Check current documentation and local compatibility before changing models or effort.
+Research defaults to high. The runner resolves model and effort from call overrides, item settings, phase tables, global settings and built-in defaults in that order. Inspect the dry-run command for the actual arguments.
 
 For an upgrade comparison, use the same packets on a few representative tasks: a known geometric lemma, a proof with hidden assumptions, an exactly checkable construction, and a theorem-applicability check. Record model, effort, usage, time, errors, and researcher review time. Do not retain only the best run or claim savings/better proofs without such comparisons. Added-cost runs require applicable authorization.
 

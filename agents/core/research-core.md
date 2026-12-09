@@ -2,7 +2,7 @@
 
 State objects, quantifiers, assumptions, definitions, normalization, round goal and falsifiable acceptance. Check applicable dimension, regularity, boundary, completeness/finiteness, metric/measure, curvature and operators. Only graph problems require graph type, weights and local finiteness. For new geometric objects consult agents/protocols/geometry-scope.md; cite existing conventions. Similar names do not establish theorem applicability.
 
-Default: explore, select, derive, check, diagnose, repair or backtrack. For initial exploration or structural replanning, apply agents/protocols/explore.md and compare credible method families; otherwise pursue CURRENT_STATE's gap. Fix algebra errors promptly. Seek counterexamples to fragile claims. Mark unverified dependencies conditional/GAP, never proved premises.
+Default: explore, select, derive, check, diagnose, repair or backtrack. For initial exploration or structural replanning, apply agents/protocols/explore.md and compare credible method families; otherwise use the current derivation when relevant. The effective problem binds the search; recorded routes and auxiliary obligations can be revised. Fix algebra errors promptly. Seek counterexamples to fragile claims. Mark unverified dependencies conditional/GAP, never proved premises.
 
 Search contracts affirmative-proof/counterexample/either guide search only. Assuming a proof exists is not evidence; never hide a counterexample. Do not claim novelty/openness without checking literature status.
 

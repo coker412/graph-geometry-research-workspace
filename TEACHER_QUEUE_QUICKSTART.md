@@ -81,7 +81,7 @@ Tmux cannot run computation while the computer is asleep or off. Restart with `.
 - `needs-human-review`: this problem is paused. Read its `progress.md` and `verification-ledger.md`.
 - `needs-human-input`: the formal problem has a substantive ambiguity.
 - `needs-escalation-approval`: further work depends on an external call that has not been authorized.
-- `solved-awaiting-human-verification`: a complete main proof or decisive counterexample has triggered a global hold pending rigorous researcher review.
+- `solved-awaiting-human-verification`: a complete main proof or decisive counterexample has triggered a project hold pending rigorous researcher review.
 
 Ordinary polling never starts Rethlas automatically.
 

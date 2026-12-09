@@ -117,7 +117,7 @@ View and stop:
 ./tools/conjecture_queue.sh stop
 ```
 
-Each call is bounded. Project files retain long-term state, and the queue rotates fairly. `needs-human-review` pauses one problem. A complete main candidate that has passed the ten audit checks enters `solved-awaiting-human-verification`, creating a global hold for researcher review. Rethlas never starts automatically.
+Each call is bounded. Project files retain long-term state, and the queue rotates fairly. `needs-human-review` pauses one problem. A complete main candidate that has passed the ten audit checks enters `solved-awaiting-human-verification`, creating a project hold for researcher review. Rethlas never starts automatically.
 
 New items default to `search_contract = "affirmative-proof"` and `stagnation_rounds_before_blocked = 0`. Use `counterexample` for a counterexample task. Explicit `information_mode` selects offline, connected, or mixed-isolated work; when empty, `web_search` supplies the compatibility setting. Preserve the provenance and route exposure of each stage.
 

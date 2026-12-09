@@ -115,6 +115,8 @@ class ConjectureQueueTest(unittest.TestCase):
         self.assertEqual(self._startup_case(iter([1, 0]), [False, True]), 0)
 
     def test_focused_start_preserves_global_solution_hold(self) -> None:
+        with queue.RUNNER_CONFIG.open("a") as f:
+            f.write('candidate_hold_scope = "global"\n')
         queue.add_item(argparse.Namespace(slug="held", title="Held"))
         item = queue.discover_items()[0]
         queue.ensure_project(item)
@@ -123,6 +125,34 @@ class ConjectureQueueTest(unittest.TestCase):
              contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(queue.start_runner(argparse.Namespace(slug=None)), 3)
         run.assert_not_called()
+
+    def test_pending_candidate_allows_independent_item_and_respects_explicit_pause(self):
+        for slug in ('main-a','unrelated-b','uses-a'):
+            queue.add_item(argparse.Namespace(slug=slug, title=slug))
+            path = queue.item_dir(slug) / 'config.toml'
+            path.write_text(path.read_text().replace('ready = false','ready = true') +
+                            ('\ndepends_on = ["main-a"]\n' if slug == 'uses-a' else ''))
+        items = queue.discover_items()
+        for item in items:
+            queue.ensure_project(item)
+        queue.write_status('main-a','solved-awaiting-human-verification')
+        frozen = queue.project_dir('main-a')/'notes/proof.md'
+        frozen.write_text('Candidate awaiting its original review.')
+        config = queue.load_runner_config()
+        config['codex_path'] = '/bin/true'
+        for slug, code in [('unrelated-b',0),('uses-a',3),('main-a',3)]:
+            args = argparse.Namespace(slug=slug,once=True,dry_run=True)
+            self.assertEqual(queue.run_loop_body(args,config,None),code)
+        with mock.patch.object(queue,'execute_attempt',return_value=0) as execute:
+            self.assertEqual(queue.run_loop_body(argparse.Namespace(slug=None,once=True,dry_run=True),config,None),0)
+            self.assertEqual(execute.call_args.args[0]['slug'],'unrelated-b')
+        with queue.RUNNER_CONFIG.open('a') as handle:
+            handle.write('global_pause = true\n')
+        with mock.patch.object(queue, 'run_codex_process') as model:
+            self.assertEqual(queue.execute_attempt(next(i for i in items if i['slug']=='unrelated-b'),config),3)
+            model.assert_not_called()
+        self.assertEqual(queue.read_status('main-a'),'solved-awaiting-human-verification')
+        self.assertEqual(frozen.read_text(),'Candidate awaiting its original review.')
 
     def test_add_prepare_snapshot_and_status(self) -> None:
         args = argparse.Namespace(slug="sample-problem", title="Sample Problem")

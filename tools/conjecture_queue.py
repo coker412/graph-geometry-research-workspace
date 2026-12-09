@@ -100,8 +100,6 @@ def load_runner_config() -> dict:
     config = load_toml(RUNNER_CONFIG)
     defaults = {
         "session_name": "important_conjectures",
-        "model": "",
-        "reasoning_effort": "high",
         "runtime_version": 2,
         "phase": "research",
         "attempt_timeout_minutes": 90,
@@ -113,6 +111,9 @@ def load_runner_config() -> dict:
         "max_consecutive_runtime_failures": 3,
     }
     defaults.update(config)
+    if type(defaults.get('global_pause', False)) is not bool or defaults.get(
+            'candidate_hold_scope', 'project') not in {'project', 'global'}:
+        raise ValueError('invalid global_pause or candidate_hold_scope')
     if defaults["runtime_version"] not in (1, 2):
         raise ValueError("runtime_version must be 1 or 2")
     runtime.phase_config(defaults, {})
@@ -509,15 +510,19 @@ def ensure_project(item: dict) -> Path:
     return project
 
 
+def effective_problem(source: Path) -> Path:
+    revised = source / 'effective-problem.md'
+    return revised if revised.is_file() else source / 'problem.md'
+
+
 def source_files(source: Path) -> list[Path]:
     files = [source / "problem.md", source / "config.toml"]
-    refs = source / "references"
-    if refs.is_dir():
-        files.extend(
-            path
-            for path in sorted(refs.rglob("*"))
-            if path.is_file() and not path.is_symlink()
-        )
+    if effective_problem(source).name != 'problem.md':
+        files.append(effective_problem(source))
+    for folder in ('references', 'starting'):
+        refs = source / folder
+        if refs.is_dir():
+            files.extend(path for path in sorted(refs.rglob('*')) if path.is_file() and not path.is_symlink())
     return files
 
 
@@ -573,7 +578,7 @@ def create_input_snapshot(item: dict, project: Path) -> Path:
         "# Current Input\n\n"
         f"- 来源：`{source.relative_to(ROOT)}`\n"
         f"- 不可变快照：`input-snapshots/{short_hash}/`\n"
-        f"- 题目：`input-snapshots/{short_hash}/problem.md`\n"
+        f"- 题目：`input-snapshots/{short_hash}/{effective_problem(destination).name}`\n"
         f"- 更新时间：{now_iso()}\n",
         encoding="utf-8",
     )
@@ -606,14 +611,14 @@ def build_prompt(
         information_mode = """本次启动的信息模式为 `offline`：禁止公共互联网、连接器和新增外部数据源；不得读取题目快照 references/ 或项目 references.md 中的外部文献内容。只使用正式题目、明确允许的基础事实、内部生成且来源可追踪的项目状态、计算和推理。记忆中的外部定理只能登记为待核查线索，不能作为证明依据；不得宣称结果新颖或问题开放。"""
         evidence_instruction = "外部记忆只可记录为待核查线索，不得进入证明依赖。"
         input_instruction = (
-            f"2. {project / 'CURRENT_INPUT.md'} 及其指向的 problem.md 和 config.toml；"
+            f"2. {project / 'CURRENT_INPUT.md'} 及其指向的 {effective_problem(snapshot).name} 和 config.toml；"
             "不要读取快照 references/"
         )
     return f"""你正在执行“重要猜想队列”的一个独立研究回合（兼容回合，由根 Agent 收尾）。
 
 题目标识：{slug}
 {item.get('_progress_instruction', '')}
-题目快照：{snapshot / 'problem.md'}
+题目快照：{effective_problem(snapshot)}
 研究项目：{project}
 
 先完整读取：
@@ -621,12 +626,12 @@ def build_prompt(
 {input_instruction}
 3. {project / CURRENT_STATE_NAME}
 4. CURRENT_STATE.md 明确指向的 ledger 行、proof-map 节点、路线和直接证据
-5. notes/ 中与当前最小缺口直接相关的材料
+5. notes/ 中与本次所选问题有关的推导和证据
 
 渐进读取规则：
 - CURRENT_STATE.md 是下一回合的短入口，目标 6 KiB，超过 8 KiB 提醒，新摘要至多 12 KiB/{CURRENT_STATE_MAX_LINES} 行；旧摘要暂兼容 {CURRENT_STATE_MAX_BYTES // 1024} KiB。保留量词、假设、等级和证据指针，不截断证明来满足大小。
 - 保留标准章节名：{'、'.join(CURRENT_STATE_REQUIRED_HEADINGS)}。结束前运行 `./queue.sh state-audit --slug {slug}`，自行修复格式错误；格式检查不构成数学认证。
-- 先执行 CURRENT_STATE.md 的下一有界目标；开工写明原缺口、拟改变的数学机制和证伪测试。结束时用具体命题比较缺口前后，区分真正关闭、条件性改写和仍原样未闭合。分支数量、审计次数、链接检查及台账更新不计作数学推进。
+- 由当前有效原题、相关证据、新信息和你的数学判断选择本次目标。CURRENT_STATE.md 的下一步供参考；开工写明所选问题、拟改变的数学机制和证伪测试。结束时用具体命题比较缺口前后，区分真正关闭、条件性改写和仍原样未闭合。分支数量、审计次数、链接检查及台账更新不计作数学推进。
 - 不得默认完整重读 progress.md、ideas.md、research-tree.md、proof-map.md 或 verification-ledger.md。只读取当前目标实际需要的段落、节点和证据。
 - 若 CURRENT_STATE.md 的 migration-status 为 `pending`，先读取 README/proof-map 的当前状态段、最近一个完整 progress 回合和其中引用的 ledger/证据，建立保守摘要；遗漏的旧结果按未知处理，不得自行降低或提高证据等级。随后把 migration-status 改为 `complete`。
 
@@ -636,7 +641,7 @@ def build_prompt(
 
 本回合要求：
 - 直接推进搜索承诺指定的目标；不得以问题可能公开为理由停止。
-- 普通回合使用一个 researcher，选择一个主路线深入。初始发散或结构重规划按 explore 协议比较可信方法族，不为凑数虚构路线；已有路线直接从当前 gap 接续。未经研究者明确要求，不新增探索或审查 Agent；保留显式配置的 mixed-isolated 两支与汇合。当前不开展形式化。
+- 普通回合使用一个 researcher，选择一个主路线深入。初始发散或结构重规划按 explore 协议比较可信方法族，不为凑数虚构路线；旧路线即使有局部成果，也可就其与主问题的联系决定继续或另选机制，并在本轮实际检验。未经研究者明确要求，不新增探索或审查 Agent；保留显式配置的 mixed-isolated 两支与汇合。当前不开展形式化。
 - ideas.md 方法族登记表只在机制或结构改变时更新；等强改写不计缺口缩小。
 - 研究者明确要求多智能体时，按 agents/protocols/multi-agent.md 执行；子 Agent 只写独立产物，根 Agent 统一收尾。
 - 优先产生可复用的严格中间结果、反例测试、计算证据或精确缺口。{evidence_instruction}
@@ -651,7 +656,7 @@ def build_prompt(
 - 需要独立验证但没有获授权的审查者时，保存冻结材料并如实报待审查，不冒充独立 REVIEW，不因这一点停下可继续的条件探索；自查不提高证据等级。
 - 经审查成立但尚未完整解决主猜想的中间引理或部分结果，应准确标为 partial-result 或 proof-draft，记录其适用范围和下一缺口；只要仍有明确路线，状态可以保持 pushing，之后继续公平轮询。
 - 重要中间结果、可发表性或辅助候选尚缺独立认证，本身都不触发 needs-human-review。加强自查后保持 pushing，并在后续报告重要性、证据和待核项。只有具体研究者决定实际阻止授权工作，或原题完整候选的审计未完成时，才使用数学原因的 needs-human-review；运行完整性故障仍按原恢复规则处理。
-- 只有在已经给出主猜想的完整候选证明，或者给出并严格核验了足以彻底否定主猜想的反例，而且十项验证清单全部通过时，才把 {project / '.conjecture-status'} 改成单独一行 solved-awaiting-human-verification。这会冻结整个队列，等待老师逐步复核。单个 Codex 回合即使自检通过也最多是 proof-draft；只有独立 Agent/Rethlas 审查通过后才可标为 agent-verified。
+- 只有在已经给出主猜想的完整候选证明，或者给出并严格核验了足以彻底否定主猜想的反例，而且十项验证清单全部通过时，才把 {project / '.conjecture-status'} 改成单独一行 solved-awaiting-human-verification。这会暂停该项目，等待老师逐步复核。单个 Codex 回合即使自检通过也最多是 proof-draft；只有独立 Agent/Rethlas 审查通过后才可标为 agent-verified。
 - 如果题目有实质歧义，把状态改为 needs-human-input，并记录必须由老师决定的精确问题。
 - 如果后续确实依赖尚未获授权的 Rethlas 调用，把状态改为 needs-escalation-approval；不得启动 Rethlas。
 - 如果仍有明确可推进的下一步，状态保持 pushing。
@@ -700,6 +705,8 @@ def codex_command(
         "-a",
         "never",
     ]
+    if config.get('context_strategy') == 'independent':
+        command.extend(['-c', 'features.memories=false'])
     if web_search is None:
         web_search = resolve_information_mode(config) == "connected"
     if web_search:
@@ -860,21 +867,27 @@ def run_codex_process(
     started = time.monotonic()
     timed_out = False
     cancelled = False
+    model_calls = 0
     return_code = 1
     try:
         with event_log.open("w", encoding="utf-8") as output:
             if cancel_event is not None and cancel_event.is_set():
                 return {"return_code": 130, "timed_out": False, "cancelled": True,
-                        "duration_seconds": 0, "usage": runtime.telemetry(event_log)}
+                        "model_calls": 0, "duration_seconds": 0, "usage": runtime.telemetry(event_log)}
             process = subprocess.Popen(
                 command,
                 cwd=cwd,
+                # The queue supplies the complete prompt on argv. Piped terminal
+                # input would otherwise be appended to the model's launch context.
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
                 bufsize=1,
                 start_new_session=True,
             )
+
+            model_calls = 1
 
             def pump_output() -> None:
                 assert process.stdout is not None
@@ -927,7 +940,7 @@ def run_codex_process(
         with event_log.open("a", encoding="utf-8") as output:
             output.write(f"runner error: {exc}\n")
         print(f"[{label or 'codex'}] runner error: {exc}", file=sys.stderr, flush=True)
-    return {"return_code": return_code, "timed_out": timed_out, "cancelled": cancelled,
+    return {"return_code": return_code, "timed_out": timed_out, "cancelled": cancelled, "model_calls": model_calls,
             "duration_seconds": round(time.monotonic() - started, 3),
             "usage": runtime.telemetry(event_log)}
 
@@ -1021,7 +1034,7 @@ def build_connected_lane_prompt(
     return f"""你是 mixed-isolated 研究回合中的联网核查分支。
 
 题目标识：{item['slug']}
-冻结题目：{lane_snapshot / 'problem.md'}
+冻结题目：{effective_problem(lane_snapshot)}
 冻结项目副本：{lane_project}
 
 先完整读取：
@@ -1333,6 +1346,7 @@ def execute_mixed_isolated_attempt(
         or offline_result["timed_out"]
         or connected_result_state["timed_out"]
     )
+    lane_calls = sum(lane.get("model_calls", 1) for lane in results.values())
     if lane_failed:
         metadata["integration"] = {
             "status": "skipped",
@@ -1347,7 +1361,7 @@ def execute_mixed_isolated_attempt(
             "timed_out": bool(
                 offline_result["timed_out"] or connected_result_state["timed_out"]
             ),
-            "event_log": offline_event,
+            "model_calls": lane_calls, "event_log": offline_event,
             "last_message": offline_last if offline_last.is_file() else None,
             "lane_event_logs": {
                 "offline": offline_event,
@@ -1377,7 +1391,7 @@ def execute_mixed_isolated_attempt(
         encoding="utf-8",
     )
     return {
-        **integration_result,
+        **integration_result, "model_calls": lane_calls + integration_result.get("model_calls", 1),
         "event_log": integration_event,
         "last_message": integration_last if integration_last.is_file() else None,
         "lane_event_logs": {
@@ -1425,8 +1439,49 @@ def execute_attempt(item: dict, config: dict, dry_run: bool = False) -> int:
         return _execute_attempt(item, config)
 
 
+def research_context(config: dict, item: dict, mode: str, report: dict | None, project: Path) -> str:
+    strategy = config.get('call_overrides', {}).get('context_strategy',
+        item.get('config', {}).get('context_strategy', config.get('context_strategy', 'continue')))
+    if strategy not in {'continue', 'independent', 'auto'}:
+        raise ValueError(f'unknown context strategy: {strategy}')
+    ordinary = config.get('runtime_version', 2) == 2 and config['phase'] == 'research' and mode != 'mixed-isolated'
+    if strategy == 'independent' and ordinary and item.get('dir'):
+        source = effective_problem(item['dir'])
+        if source.name == 'problem.md' and runtime.includes_history(source.read_text()):
+            raise ValueError('legacy problem contains research history: prepare the complete effective-problem.md with confirmed constraints')
+    if strategy == 'independent' and not ordinary:
+        raise ValueError('independent context requires ordinary V2 research; keep the configured lane and audit policy')
+    if strategy == 'independent' and 'context_strategy' not in config.get('call_overrides', {}) and working_comparison_due(project, mode):
+        return 'continue'
+    if strategy != 'auto':
+        return strategy
+    if not ordinary or working_comparison_due(project, mode):
+        return 'continue'
+    repeat = report and (report['decision'].get('repeat_rounds', 0) >= 2
+                         or report['scheduling'].get('repeated_without_derivation'))
+    source = effective_problem(item['dir']) if item.get('dir') else None
+    request = runtime.working_manifest(project).get('next_independent')
+    requested = (request and source and (mode == 'connected' or request['mode'] == 'offline')
+                 and request['problem_sha256'] == runtime.digest(source))
+    if requested or repeat:
+        if source and source.name == 'problem.md' and runtime.includes_history(source.read_text()):
+            return 'continue'
+        return 'independent'
+    return 'continue'
+
+
+def working_comparison_due(project: Path, mode: str) -> bool:
+    return any(mode == 'connected' or entry['mode'] == 'offline'
+               for entry in runtime.working_manifest(project).get('pending_explorations', []))
+
+
 def _execute_attempt(item: dict, config: dict, dry_run: bool = False) -> int:
     slug = item["slug"]
+    holds = solution_holds() if config.get('candidate_hold_scope') == 'global' or item.get('config', {}).get('depends_on') else []
+    held = queue_hold(config, holds, item)
+    if held or (RUNNER_CONFIG.is_file() and load_toml(RUNNER_CONFIG).get('global_pause') is True):
+        print(held or 'explicit global_pause', file=sys.stderr)
+        return 3
     state = read_runtime_state(slug)
     if unfinished_execution(slug, state, update_status=not dry_run):
         return 1
@@ -1446,7 +1501,6 @@ def _execute_attempt(item: dict, config: dict, dry_run: bool = False) -> int:
     event_log = logs / f"attempt-{attempt_number:04d}-{timestamp}.jsonl"
     last_message = logs / f"attempt-{attempt_number:04d}-{timestamp}-last.md"
     information_mode = effective_information_mode(item, config)
-    config = runtime.phase_config(config, item, state)
     # Spend stronger reasoning on decisions, route generation, and certification;
     # keep ordinary execution of an established route at the configured research
     # effort.  The compatibility runner plans and executes within one call, so a
@@ -1464,13 +1518,13 @@ def _execute_attempt(item: dict, config: dict, dry_run: bool = False) -> int:
     decision_round = attempt_number == 1 or previous_action in {
         "switch-route", "review-strategy"
     }
+    config = runtime.phase_config(config, item, decision=decision_round)
     if previous_action == "certify":
-        config = runtime.phase_config(
-            {**config, "phase": "critical-audit"}, {}, state
-        )
-    elif decision_round:
-        config = {**config, "reasoning_effort": "high"}
+        config = runtime.phase_config(config, item, phase="critical-audit")
     use_v2 = config.get("runtime_version", 2) == 2 and information_mode != "mixed-isolated"
+    strategy = research_context(config, item, information_mode, previous_progress, candidate_project)
+    independent = strategy == 'independent'
+    config['context_strategy'] = strategy
     task_version = config.get('research_task_version', 0) if (use_v2 or information_mode == 'mixed-isolated') else 0
     if (runtime.tasks.read(candidate_project, runtime.tasks.TASK_FILE).get("active")
             and task_version != 1):
@@ -1488,7 +1542,10 @@ def _execute_attempt(item: dict, config: dict, dry_run: bool = False) -> int:
         print(f"[dry-run] 项目：{project}")
         print(f"[dry-run] 快照：{snapshot}")
         print(f"[dry-run] 信息模式：{information_mode}")
+        print(f"[dry-run] context={strategy}")
         print(f"[dry-run] phase={config['phase']} effort={config['reasoning_effort']} runtime={2 if use_v2 else 1}")
+        print(f"[dry-run] model={config['model'] or 'CLI default'} sources={config['selection_sources']} "
+              f"default_adjustment={config['default_adjustment']}")
         if information_mode == "mixed-isolated":
             isolated = project / "<temporary-connected-copy>"
             offline_command = codex_command(
@@ -1530,9 +1587,10 @@ def _execute_attempt(item: dict, config: dict, dry_run: bool = False) -> int:
         else:
             command = codex_command(
                 config,
-                project,
+                Path("<fresh-cwd>") if independent else project,
                 "<研究提示词>",
-                last_message,
+                Path("<fresh-cwd>/result.json") if independent else last_message,
+                sandbox="read-only" if independent else "workspace-write",
                 web_search=information_mode == "connected",
             )
             print(f"[dry-run] 命令：{shlex.join(command[:-1])} <研究提示词>")
@@ -1558,15 +1616,18 @@ def _execute_attempt(item: dict, config: dict, dry_run: bool = False) -> int:
             project, search_contract=item.get("search_contract", "either"),
             stagnation_limit=item.get("stagnation_rounds_before_blocked", 0),
         )
-    progress_round = research_progress.prepare(
-        project, f"attempt-{attempt_number:08d}-{timestamp}", attempt_number,
-        research_task_version=task_version,
-        problem_sha256=runtime.digest(snapshot / "problem.md"),
-    )
+    progress_round = None
     item = dict(item)
-    item["_progress_instruction"] = research_progress.instruction(
-        project, progress_round, previous_progress, round_result=use_v2,
-    )
+    if not independent:
+        progress_round = research_progress.prepare(
+            project, round_id, attempt_number, research_task_version=task_version,
+            problem_sha256=runtime.digest(effective_problem(snapshot)),
+            revision_source=str(effective_problem(snapshot).relative_to(project)),
+            choose_task=config['phase'] == 'research',
+        )
+        item["_progress_instruction"] = research_progress.instruction(
+            project, progress_round, previous_progress, round_result=use_v2,
+        )
     if information_mode == "mixed-isolated":
         item["_progress_integration_instruction"] = research_progress.instruction(
             project, progress_round, previous_progress, integration=True,
@@ -1575,14 +1636,27 @@ def _execute_attempt(item: dict, config: dict, dry_run: bool = False) -> int:
     if use_v2:
         round_directory = project / ".runtime/rounds" / round_id
         extra = (f"Round directory: {round_directory}\nRound ID: {round_id}\n"
-                 "Read PACKET.json for packet_sha256. Write ROUND_RESULT.json here.\n"
-                 + item["_progress_instruction"])
+                 "Write ROUND_RESULT.json here with the packet hash supplied at launch.\n"
+                 + item.get("_progress_instruction", ""))
         try:
             issues = validate_current_state(project)
+            if independent:
+                temp_parent = Path(tempfile.gettempdir()).resolve()
+                if temp_parent.is_relative_to(ROOT.resolve()):
+                    temp_parent = Path('/tmp')
+                if temp_parent.is_relative_to(ROOT.resolve()) or any((parent / name).exists()
+                        for parent in (temp_parent, *temp_parent.parents) for name in ('AGENTS.md', 'AGENTS.override.md')):
+                    raise ValueError('fresh working directory would inherit workspace instructions')
+                for directory in (project, *project.parents):
+                    settings = directory / '.codex'
+                    if (settings / 'config.toml').is_file() or any((settings / 'rules').glob('*.rules')):
+                        raise ValueError(f"independent cwd would omit project CLI policy at {settings}; preserve it before launching")
+                    if directory == ROOT:
+                        break
             if issues:
                 raise ValueError("invalid baseline state: " + "; ".join(issues))
             packet, packet_metadata = runtime.compile_packet(
-                ROOT, project, snapshot / "problem.md", config, item,
+                ROOT, project, effective_problem(snapshot), config, item,
                 information_mode, extra,
             )
             state.pop("packet_error", None)
@@ -1595,6 +1669,7 @@ def _execute_attempt(item: dict, config: dict, dry_run: bool = False) -> int:
     write_status(slug, "pushing")
     if use_v2:
         runtime.prepare_round(project, round_directory, packet, packet_metadata)
+        baseline_digest = runtime.digest(round_directory / "BASELINE.json")
     started_at = now_iso()
     # Reserve before launching. An unexpected exit leaves an explicit recovery
     # marker and cannot erase spent attempts or silently replay partial work.
@@ -1620,10 +1695,24 @@ def _execute_attempt(item: dict, config: dict, dry_run: bool = False) -> int:
             attempt_number,
             timestamp,
         )
+    elif independent:
+        # Outside the repository's instruction hierarchy. The CLI retains user settings,
+        # its approval policy and source mode. Read-only tools may still read known paths.
+        with tempfile.TemporaryDirectory(prefix="independent-research-", dir=temp_parent) as tmp:
+            cwd = Path(tmp).resolve()
+            answer = cwd / 'result.json'
+            command = codex_command(config, cwd, packet, answer,
+                                     web_search=information_mode == 'connected', sandbox='read-only')
+            result = run_codex_process(command, cwd, event_log, int(config.get('attempt_timeout_minutes', 90)) * 60)
+            if answer.is_file() and not answer.is_symlink():
+                shutil.copyfile(answer, last_message)
+        outcome = {**result, "event_log": event_log,
+                   "last_message": last_message if last_message.is_file() else None,
+                   "lane_event_logs": {information_mode: event_log}}
     else:
         prompt = (
-            f"Execute one bounded {config['phase']} step in {project}; continue its mathematical task. "
-            f"Read {round_directory / 'RESEARCH_PACKET.md'} and PACKET.json. "
+            f"Execute one bounded {config['phase']} step in {project} under the effective problem. "
+            f"Read {round_directory / 'RESEARCH_PACKET.md'}. packet_sha256={packet_metadata['packet_sha256']}. "
             "Included instructions are already loaded; follow evidence slices, not full histories. "
             "Write ROUND_RESULT.json in that round directory. Do not edit protected state files. "
             f"Before finishing, run the read-only check: {shlex.quote(sys.executable)} "
@@ -1670,6 +1759,18 @@ def _execute_attempt(item: dict, config: dict, dry_run: bool = False) -> int:
     result_record = None
     if use_v2 and return_code == 0 and not timed_out:
         try:
+            if (runtime.digest(round_directory / 'BASELINE.json') != baseline_digest or
+                    runtime.read_json(round_directory / 'PACKET.json') != packet_metadata or
+                    runtime.digest(round_directory / 'RESEARCH_PACKET.md') != packet_metadata['packet_sha256']):
+                raise ValueError('prepared baseline or packet changed during research')
+            if independent:
+                authored = runtime.read_json(last_message)
+                if set(authored) != {'derivation', 'main_candidate'}:
+                    raise ValueError('independent response requires derivation and main_candidate only')
+                research_progress.write_new(round_directory / 'ROUND_RESULT.json', dict(**authored,
+                    round_id=round_id, schema_version=1, packet_sha256=packet_metadata['packet_sha256'],
+                    round_status='independent-exploration', information_mode=information_mode,
+                    problem_sha256=packet_metadata['problem_sha256'], new_claims=[], evidence=[]))
             result_record = runtime.apply_result(project, round_directory)
             state.pop("round_result_error", None)
         except (OSError, ValueError, TypeError, KeyError) as exc:
@@ -1725,23 +1826,29 @@ def _execute_attempt(item: dict, config: dict, dry_run: bool = False) -> int:
     telemetry_record = {
         "model_requested": config.get("model") or "cli-default (unresolved)",
         "reasoning_effort": config["reasoning_effort"], "phase": config["phase"],
-        "lane_requests": lane_requests,
+        "lane_requests": lane_requests, "selection_sources": config["selection_sources"],
+        "default_adjustment": config["default_adjustment"],
+        "model_calls": outcome.get("model_calls"),
         "duration_seconds": round(time.monotonic() - attempt_started, 3),
         "usage": usage, "packet": packet_metadata, "result": result_record,
     }
     runtime.write_json(logs / f"attempt-{attempt_number:04d}-{timestamp}-telemetry.json", telemetry_record)
     state["last_telemetry"] = telemetry_record
-    research_progress.finish(project, progress_round, return_code, timed_out)
-    progress_report = research_progress.summary(
-        project, search_contract=item.get("search_contract", "either"),
-        stagnation_limit=item.get("stagnation_rounds_before_blocked", 0),
-    )
-    state["progress_assessment"] = {
-        "round": str(progress_round.relative_to(project)),
-        "status": (progress_report["latest"] or {}).get("status", "unknown"),
-        "decision": progress_report["decision"],
-        "scheduling": progress_report.get("scheduling", {}),
-    }
+    if progress_round is not None:
+        research_progress.finish(project, progress_round, return_code, timed_out)
+        progress_report = research_progress.summary(
+            project, search_contract=item.get("search_contract", "either"),
+            stagnation_limit=item.get("stagnation_rounds_before_blocked", 0),
+        )
+        state["progress_assessment"] = {
+            "round": str(progress_round.relative_to(project)),
+            "status": (progress_report["latest"] or {}).get("status", "unknown"),
+            "decision": progress_report["decision"],
+            "scheduling": progress_report.get("scheduling", {}),
+        }
+    else:
+        state['progress_assessment'] = {'round': str(round_directory.relative_to(project)),
+                                        'status': 'pending-comparison' if result_record else 'execution-error'}
     outcome_event_log = Path(outcome["event_log"])
     outcome_last_message = outcome.get("last_message")
 
@@ -1884,7 +1991,7 @@ def close_mixed_result(project: Path, directory: Path, queue_status: str) -> dic
                           else 'no-progress' if result['claimed_kind'] in {'repeat', 'inconclusive'}
                           else 'progress'), queue_status=queue_status)
         if adapted['round_status'] == 'candidate-solution' and queue_status != 'solved-awaiting-human-verification':
-            raise ValueError('main candidate requires the global certification hold')
+            raise ValueError('main candidate requires the project certification hold')
         runtime.tasks.validate(project, directory, {
             'research_task_version': start['research_task_version'],
             'problem_sha256': start['research_task']['problem_sha256']}, adapted)
@@ -1940,6 +2047,21 @@ def solution_holds(items: list[dict] | None = None) -> list[str]:
         if status.is_file() and status.read_text().strip() == 'solved-awaiting-human-verification':
             holds.add(item['slug'])
     return sorted(holds)
+
+
+def queue_hold(config: dict, holds: list[str], item: dict | None = None) -> str:
+    if config.get('global_pause', False):
+        return 'explicit global_pause'
+    if holds and config.get('candidate_hold_scope', 'project') == 'global':
+        return 'global candidate hold: ' + ', '.join(holds)
+    if item:
+        deps = item.get('config', {}).get('depends_on', [])
+        if not isinstance(deps, list) or not all(isinstance(d, str) and SLUG_RE.fullmatch(d) for d in deps):
+            raise ValueError('depends_on must list explicit queue slugs')
+        affected = set(holds).intersection([item['slug'], *deps])
+        if affected:
+            return 'candidate awaiting review: ' + ', '.join(sorted(affected))
+    return ''
 
 
 def focus_lock_file(slug: str) -> Path:
@@ -2001,6 +2123,7 @@ def consume_stop_request(stop_file: Path | None = STOP_FILE) -> bool:
 
 def run_loop(args: argparse.Namespace) -> int:
     config = load_runner_config()
+    config["call_overrides"] = call_overrides(args)
     if args.dry_run:
         return run_loop_body(args, config, None)
 
@@ -2044,21 +2167,26 @@ def run_loop_body(args: argparse.Namespace, config: dict, stop_file: Path | None
             print(f"达到 max_wall_hours={max_wall_hours}；正常退出。")
             return 0
 
+        # An operator's durable global pause also applies at live round boundaries.
+        if RUNNER_CONFIG.is_file() and load_toml(RUNNER_CONFIG).get('global_pause') is True:
+            print("explicit global_pause", file=sys.stderr)
+            return 3
         items = discover_items()
         holds = solution_holds(items)
-        if holds:
-            print(
-                "全局解答冻结：以下题目声称已完整解决，等待老师审查：" + ", ".join(holds),
-                file=sys.stderr,
-            )
-            print("处理后用 set-status 明确改变状态，才能继续队列。", file=sys.stderr)
+        held = queue_hold(config, holds)
+        if held:
+            print(held, file=sys.stderr)
             return 3
         if args.slug:
             items = [item for item in items if item["slug"] == args.slug]
             if not items:
                 print(f"错误：找不到题目 {args.slug}", file=sys.stderr)
                 return 2
-        runnable = eligible_items(items, update_status=not args.dry_run)
+        if args.slug and queue_hold(config, holds, items[0]):
+            print(queue_hold(config, holds, items[0]), file=sys.stderr)
+            return 3
+        runnable = eligible_items([i for i in items if not queue_hold(config, holds, i)],
+                                  update_status=not args.dry_run)
         if not runnable:
             idle_cycles += 1
             if args.once or args.dry_run:
@@ -2085,8 +2213,11 @@ def run_loop_body(args: argparse.Namespace, config: dict, stop_file: Path | None
                 # A second alias runner must not spin while another owns the same
                 # project, or change the owning runner's shared status to a hold.
                 return attempt_code
-            if read_status(item["slug"]) == "solved-awaiting-human-verification":
-                print("主问题声称已完整解决，触发全局解答冻结。", flush=True)
+            if config.get('call_overrides', {}).get('context_strategy') == 'independent':
+                config['call_overrides'].pop('context_strategy')  # One requested fresh call.
+            if (read_status(item["slug"]) == "solved-awaiting-human-verification" and
+                    (args.slug or args.once or config.get('candidate_hold_scope') == 'global')):
+                print("完整候选已保留，等待该题审查。", flush=True)
                 return 3
             if args.once or args.dry_run:
                 return attempt_code
@@ -2304,6 +2435,9 @@ def start_runner(args: argparse.Namespace) -> int:
         if lock_held(project_execution_lock_file(slug)):
             print(f"错误：该研究项目已有执行者（可能使用另一题目标识）：{project_dir(slug)}", file=sys.stderr)
             return PROJECT_BUSY_EXIT
+        if read_status(slug) == 'solved-awaiting-human-verification':
+            print(f"{slug}: candidate awaiting review", file=sys.stderr)
+            return 3
         if read_status(slug) not in RUNNABLE_STATUSES:
             print(
                 f"错误：题目 {slug} 的状态为 {read_status(slug)}，不能自动继续。",
@@ -2312,13 +2446,9 @@ def start_runner(args: argparse.Namespace) -> int:
             return 2
     session = focus_session_name(config, slug) if slug else str(config["session_name"])
     holds = solution_holds()
-    if holds:
-        print(
-            "错误：存在 solved-awaiting-human-verification，全局解答冻结中："
-            + ", ".join(holds),
-            file=sys.stderr,
-        )
-        print("请先审查并用 set-status 明确处理。", file=sys.stderr)
+    held = queue_hold(config, holds, item if slug else None)
+    if held:
+        print(held, file=sys.stderr)
         return 3
     if slug and runner_lock_held():
         print("错误：公平队列正在运行；请先安全停止。", file=sys.stderr)
@@ -2355,6 +2485,9 @@ def start_runner(args: argparse.Namespace) -> int:
     command = [sys.executable, str(Path(__file__).resolve()), "run"]
     if slug:
         command.extend(["--slug", slug])
+    for key, flag in (("model", "--model"), ("reasoning_effort", "--effort"), ("context_strategy", "--context")):
+        if key in call_overrides(args):
+            command.extend([flag, getattr(args, key)])
     result = subprocess.run(
         [tmux, "new-session", "-d", "-s", session, shlex.join(command)], check=False
     )
@@ -2557,10 +2690,15 @@ def show_usage(args: argparse.Namespace) -> int:
                 if args.slug and slug != args.slug:
                     continue
                 row = rows.setdefault(slug, dict(rounds=0, measured=0, input_tokens=None,
-                    output_tokens=None, cached_input_tokens=None, xhigh=None, reported_progress=None))
+                    output_tokens=None, cached_input_tokens=None, xhigh=None, reported_progress=None,
+                    model_calls=None, duration_seconds=None, calls_recorded_rounds=0, timed_rounds=0))
                 row["rounds"] += 1
                 record = event.get("telemetry") or {}
                 usage = record.get("usage") or {}
+                for key, coverage in (("model_calls", "calls_recorded_rounds"), ("duration_seconds", "timed_rounds")):
+                    if record.get(key) is not None:
+                        row[key] = (row[key] or 0) + record[key]
+                        row[coverage] += 1
                 row["measured"] += int(bool(usage.get("complete")))
                 if record.get("reasoning_effort"):
                     row["xhigh"] = (row["xhigh"] or 0) + int(record["reasoning_effort"] == "xhigh")
@@ -2573,13 +2711,18 @@ def show_usage(args: argparse.Namespace) -> int:
         print(json.dumps(rows, ensure_ascii=False, indent=2))
     else:
         print("usage: historical missing telemetry is unknown; progress is self-reported, not verified")
-        print("slug  rounds  measured  input  cached  output  xhigh  reported-progress")
+        print("slug  rounds  measured  calls  seconds  input  cached  output  xhigh  reported-progress")
         for slug, row in sorted(rows.items()):
             values = [str(row[k]) for k in ("rounds", "measured")]
             values += [str(row[k]) if row[k] is not None else "?" for k in
-                       ("input_tokens", "cached_input_tokens", "output_tokens", "xhigh", "reported_progress")]
+                       ("model_calls", "duration_seconds", "input_tokens", "cached_input_tokens", "output_tokens", "xhigh", "reported_progress")]
             print(slug + "  " + "  ".join(values))
     return 0
+
+
+def call_overrides(args: argparse.Namespace) -> dict:
+    return {key: getattr(args, key) for key in ('model', 'reasoning_effort', 'context_strategy')
+            if getattr(args, key, None) is not None}
 
 
 def preview_packet(args: argparse.Namespace) -> int:
@@ -2588,11 +2731,17 @@ def preview_packet(args: argparse.Namespace) -> int:
         raise ValueError("unknown item")
     item = items[0]
     project = project_dir(args.slug)
-    config = runtime.phase_config(load_runner_config(), item)
+    config = runtime.phase_config({**load_runner_config(), "call_overrides": call_overrides(args)}, item)
     mode = effective_information_mode(item, config)
     if mode == "mixed-isolated":
         raise ValueError("mixed-isolated uses the compatibility lane protocol; packet preview is for ordinary rounds")
-    text, metadata = runtime.compile_packet(ROOT, project, item["dir"] / "problem.md", config, item, mode)
+    previous = research_progress.summary(project) if project.is_dir() else None
+    if previous and research_progress.scheduling_decision(previous).get('action') == 'certify':
+        config = runtime.phase_config(config, item, phase='critical-audit')
+    config['context_strategy'] = research_context(config, item, mode, previous, project)
+    initial = current_state_template(item, migration_status='complete') if not project.exists() else None
+    text, metadata = runtime.compile_packet(ROOT, project, effective_problem(item["dir"]), config, item, mode,
+                                            initial_state=initial)
     print(text if args.content else json.dumps(metadata, ensure_ascii=False, indent=2))
     return 0
 
@@ -2628,9 +2777,19 @@ def build_parser() -> argparse.ArgumentParser:
     usage = sub.add_parser("usage", help="显示已记录回合的用量，缺失数据保持未知")
     usage.add_argument("--slug")
     usage.add_argument("--json", action="store_true")
+    claim = sub.add_parser("claim", help="查找声明及其原始哈希证据")
+    claim.add_argument("--slug", required=True)
+    claim.add_argument("id")
     packet = sub.add_parser("packet", help="只读预览研究包，不调用模型或写项目")
     packet.add_argument("--slug", required=True)
     packet.add_argument("--content", action="store_true")
+    context_aliases = dict.fromkeys(
+        ("重新想", "换个思路", "不要受之前路线限制", "从原问题重新开始", "这些内容一直在重复"), "independent")
+    for command in (run, start, packet):
+        command.add_argument("--model")
+        command.add_argument("--effort", dest="reasoning_effort", help="reasoning effort supported by the selected backend")
+        command.add_argument("--context", dest="context_strategy", choices=("continue", "independent", "auto"),
+                             type=lambda s: context_aliases.get(s, s))
     progress = sub.add_parser("progress", help="比较核心缺口与证据，给出继续或换路线建议")
     progress.add_argument("--slug", help="只查看一个题目")
     progress.add_argument("--json", action="store_true", help="输出完整评估数据")
@@ -2667,6 +2826,14 @@ def main() -> int:
             return show_status()
         if args.command == "usage":
             return show_usage(args)
+        if args.command == "claim":
+            item = selected_state_items(args.slug)[0]
+            mode = effective_information_mode(item, load_runner_config())
+            # A standalone lookup cannot assume the connected lane's permission.
+            claim, slices = runtime.recover_claim(project_dir(args.slug), args.id,
+                'connected' if mode == 'connected' else 'offline')
+            print(json.dumps({'claim': claim, 'evidence': slices}, ensure_ascii=False, indent=2))
+            return 0
         if args.command == "packet":
             return preview_packet(args)
         if args.command == "progress":
@@ -2676,7 +2843,7 @@ def main() -> int:
         if args.command == "set-status":
             return set_item_status(args)
     except (OSError, RuntimeError, ValueError, tomllib.TOMLDecodeError) as exc:
-        if args.command == "run":
+        if args.command == "run" and not args.dry_run:
             # Startup can fail before a model event log exists. Preserve its
             # cause even after the tmux session disappears; do not alter quota
             # or mathematical holds from an infrastructure exception.

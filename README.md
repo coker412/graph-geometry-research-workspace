@@ -107,7 +107,7 @@ Its candidate proof remains `proof-draft`. An apparently complete argument does 
 | Track unverified dependencies | `proof-map.md` and `verification-ledger.md` preserve dependencies and evidence levels |
 | Keep experiments distinct from proofs | Computational evidence is initially `experimental` |
 | Allocate time among problems | Fair queue rotation and dedicated single-problem runners |
-| Review a complete candidate | A global hold pending certification and researcher review |
+| Review a complete candidate | Project hold pending certification and researcher review |
 | Continue a mathematical task across calls | `tools/research_tasks.py` retains the original acceptance criteria and outstanding obligations |
 | Reuse known results | Scoped literature comparisons and explicit application checks |
 | Try another formulation at a bottleneck | `agents/protocols/cross-field.md` requires a mathematical connection and an actual test |
@@ -131,7 +131,7 @@ flowchart LR
 
 Each call has a bounded scope. Long-running research consists of successive calls and persistent state. Each round must leave a reviewable artifact: a derivation, precise gap, candidate construction, failed approach with a reason, or reproducible experiment.
 
-A mathematical task can span several calls. Proving a convenient auxiliary lemma does not replace the original acceptance criteria: the agent must try to apply it to the main problem and record the remaining obligations. Repeated self-reports at the same obstacle trigger a comparison of mechanisms, without claiming independently verified stagnation.
+A mathematical task can span several calls. Proving a convenient auxiliary lemma does not replace the original acceptance criteria: the agent must try to apply it to the main problem and record the remaining obligations. The next researcher chooses a step from the effective problem, applicable evidence and new information. A productive route may continue, or the researcher may select a new task before sealing PLAN if it offers a better test of the full target. In auto mode a result can request a fresh reading with `"next_context": "independent"` even after progress. Repetition can also trigger a fresh call.
 
 Ordinary rounds use one researcher. Additional agents require an explicit request. Configured `mixed-isolated` runs use isolated branches followed by integration. Important auxiliary candidates receive stronger checks and retain conditional dependencies; complete main candidates require whole-problem certification and a pause.
 
@@ -242,7 +242,7 @@ These commands report or preview changes by default. Explicit `--apply` is requi
 
 ## Context and usage
 
-The runner selects effort by phase and compiles the relevant rules, problem, short state, and evidence slices into a research packet. A packet exceeding its hard limit is rejected before a model call. Existing routes continue from the current gap without repeatedly loading the full history.
+The runner selects effort by phase and compiles the relevant rules, problem, short state, and evidence slices into a research packet. A packet exceeding its hard limit is rejected before a model call. Continue context selects relevant evidence. Independent context starts a fresh call with the current full statement and required inputs.
 
 ```bash
 ./queue.sh packet --slug <slug>        # Preview initial context size.
@@ -250,6 +250,8 @@ The runner selects effort by phase and compiles the relevant rules, problem, sho
 ./queue.sh usage --slug <slug> --json  # Inspect structured statistics.
 ./queue.sh progress --slug <slug>     # Compare plans and reported results.
 ```
+
+For example, preview either input with `./queue.sh packet --slug NAME --context continue --content` or `--context independent`. Run one authorized fresh call with `./queue.sh once --slug NAME --context independent --effort xhigh`. Use `--model ID` for a call override. A model and effort set in the item override phase and global defaults. Ordinary chat and proof discussion need no queue registration. See the [runtime guide](shared/runtime-v2-guide.md) and [engineering checks and mathematical evaluation cases (Chinese)](tools/tests/research-runtime-cases.zh-CN.md).
 
 Input, cached input, output tokens, and elapsed time are separate measurements. Missing usage remains unknown. Context budgets measure UTF-8 bytes and constrain only the initial packet; they are not billing limits. This workspace does not calculate a monetary bill or claim experimentally established savings.
 

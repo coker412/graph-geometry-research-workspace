@@ -13,7 +13,7 @@ TASK_FILE = '.runtime/research-task.json'
 ROUTE_FILE = '.runtime/routes.json'
 CONTRACT_KEYS = ('id', 'objective', 'acceptance', 'problem_sha256')
 CLOSE_REASONS = {'continue', 'acceptance-met', 'route-exhausted',
-                 'budget-exhausted', 'certification-pause'}
+                 'budget-exhausted', 'certification-pause', 'superseded'}
 OUTCOMES = {'auxiliary', 'target-resolved', 'route-elimination', 'inconclusive'}
 
 
@@ -54,7 +54,7 @@ def restored_routes(project: Path) -> dict:
     return routes
 
 
-def route_preview(project: Path, mode: str, max_bytes: int) -> tuple[str, dict]:
+def route_preview(project: Path, mode: str, max_bytes: int, *, mentioned: set | None = None) -> tuple[str, dict]:
     """Bounded discovery index, not evidence; preserve each displayed scope whole.
 
     Use only spare packet space. Unknown/online provenance must not leak into
@@ -77,7 +77,8 @@ def route_preview(project: Path, mode: str, max_bytes: int) -> tuple[str, dict]:
         entry['id'] = rid
         entry['evidence_slices'] = specs
         eligible.append(entry)
-    eligible.sort(key=lambda r: (r.get('round_id') or '', r['id']), reverse=True)
+    mentioned = mentioned or set()
+    eligible.sort(key=lambda r: (r['id'] not in mentioned, r['id']))
     heading = ('## Recorded routes (author reports, not certification)\n'
                'Discovery only; verify the cited hashes/ranges before using evidence. '
                'This is a partial index, not the current plan or an exhaustive history. '
@@ -136,20 +137,31 @@ def contract(project: Path, round_id: str, problem_sha256: str) -> dict:
     return dict(id=round_id, objective='', acceptance='', problem_sha256=problem_sha256)
 
 
-def validate_plan(plan: dict, start: dict) -> None:
+def validate_plan(plan: dict, start: dict) -> dict | None:
     if start.get('research_task_version') != 1:
         return
     value = plan.get('research_task')
     if not isinstance(value, dict):
         raise ValueError('PLAN requires research_task')
+    expected = start['research_task']
+    if (start.get('can_replace_task') and value == {'id': expected['id']}
+            and 'replace_task_reason' not in plan):
+        value = expected
     for key in CONTRACT_KEYS:
         text(value, key)
-    expected = start['research_task']
-    for key in CONTRACT_KEYS:
-        if (key in {'id', 'problem_sha256'} or expected.get('objective')) and value[key] != expected[key]:
-            raise ValueError('research task objective/acceptance is frozen across steps')
+    if 'replace_task_reason' in plan:
+        text(plan, 'replace_task_reason')
+        if (not start.get('can_replace_task') or value['id'] != start['round_id']
+                or value['id'] == expected['id'] or value['problem_sha256'] != expected['problem_sha256']
+                or (value['objective'], value['acceptance']) == (expected['objective'], expected['acceptance'])):
+            raise ValueError('task replacement needs a revised contract and round ID under the same problem')
+    else:
+        for key in CONTRACT_KEYS:
+            if (key in {'id', 'problem_sha256'} or expected.get('objective')) and value[key] != expected[key]:
+                raise ValueError('research task objective/acceptance is frozen across steps')
     if set(value) != set(CONTRACT_KEYS):
         raise ValueError('unexpected research task contract fields')
+    return value
 
 
 def frozen_plan(project: Path, round_id: str) -> dict:
@@ -164,6 +176,9 @@ def frozen_plan(project: Path, round_id: str) -> dict:
         path = directory / name
         if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
             raise ValueError('task plan/baseline is not sealed or has changed')
+    if ('start_sha256' in lock or start.get('can_replace_task')) and (
+            lock.get('start_sha256') != hashlib.sha256((directory / 'START.json').read_bytes()).hexdigest()):
+        raise ValueError('task START differs from sealed plan')
     if lock.get('before_sha256') != start.get('before_sha256'):
         raise ValueError('task plan baseline mismatch')
     for name, expected in lock.get('supporting_evidence_sha256', {}).items():
@@ -175,8 +190,7 @@ def frozen_plan(project: Path, round_id: str) -> dict:
             raise ValueError('invalid supporting evidence path')
         if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
             raise ValueError('sealed strategy/reopening evidence changed')
-    validate_plan(plan, start)
-    return plan['research_task']
+    return validate_plan(plan, start)
 
 
 def evidence_refs(value: dict, key: str, evidence: dict, *, required=False) -> list[str]:
@@ -228,6 +242,13 @@ def validate(project: Path, directory: Path, packet: dict, result: dict) -> None
     evidence_refs(value, 'acceptance_evidence', evidence, required=reason == 'acceptance-met')
     evidence_refs(value, 'failure_evidence', evidence, required=reason == 'route-exhausted')
     evidence_refs(value, 'alternative_evidence', evidence, required=reason == 'route-exhausted')
+    if reason == 'superseded':
+        successor = value.get('successor')
+        if not remaining or not isinstance(successor, dict):
+            raise ValueError('superseded requires remaining obligations and a successor')
+        text(value, 'revision_reason')
+        for key in ('objective', 'acceptance'):
+            text(successor, key)
     if reason == 'acceptance-met' and (outcome != 'target-resolved' or remaining or result.get('round_status') == 'no-progress'):
         raise ValueError('auxiliary work/open obligations cannot close a mathematical task')
     if reason == 'certification-pause' and result.get('queue_status') not in {
@@ -265,8 +286,25 @@ def render(project: Path, directory: Path, result: dict, *,
     value = result['research_task']
     state = read(project, TASK_FILE)
     active = state.get('active') or {'contract': fixed, 'steps': 0}
+    prior = None
     if active['contract'] != fixed:
-        raise ValueError('live research task differs from sealed plan')
+        if result.get('frontier_unchanged'):
+            raise ValueError('frontier_unchanged conflicts with a replacement task')
+        start = read(project, f'notes/progress-assessment/{directory.name}/START.json')
+        source = start.get('revision_source', '')
+        plan = read(project, f'notes/progress-assessment/{directory.name}/PLAN.json')
+        if 'replace_task_reason' in plan:
+            if (active['contract'] != start['research_task'] or start.get('task_state_sha256') !=
+                    hashlib.sha256((project / TASK_FILE).read_bytes()).hexdigest()):
+                raise ValueError('live predecessor differs from the task at START')
+            source = plan['replace_task_reason']
+        elif (active != start.get('revised_task') or active['contract']['problem_sha256'] == fixed['problem_sha256']
+                or not re.fullmatch(r'input-snapshots/[0-9a-f]{16}/(?:effective-)?problem\.md', source)
+                or hashlib.sha256((project / source).read_bytes()).hexdigest() != fixed['problem_sha256']):
+            raise ValueError('live research task differs from sealed plan')
+        prior = {**active, 'close_reason': 'superseded', 'revision_reason': source,
+                 'successor_id': fixed['id']}
+        active = {'contract': fixed, 'steps': 0, 'predecessor_id': prior['contract']['id']}
     totals = state.get('totals', {'steps': 0, 'acceptance_reported': 0, 'routes_exhausted': 0})
     totals['steps'] += 1
     active = {**active, 'steps': active['steps'] + 1, 'last_round': directory.name,
@@ -276,15 +314,30 @@ def render(project: Path, directory: Path, result: dict, *,
     closed = reason in {'acceptance-met', 'route-exhausted'}
     if closed:
         totals['acceptance_reported' if reason == 'acceptance-met' else 'routes_exhausted'] += 1
-    state = dict(schema_version=1, active=None if closed else active, latest=active, totals=totals,
+    step_count = active['steps']
+    latest = active
+    displaced_at_start = prior
+    if reason == 'superseded':
+        successor = dict(id=directory.name + '-next', problem_sha256=fixed['problem_sha256'],
+                         objective=value['successor']['objective'], acceptance=value['successor']['acceptance'])
+        prior = {**active, 'revision_reason': value['revision_reason'], 'successor_id': successor['id']}
+        latest = prior
+        active = {'contract': successor, 'steps': 0, 'predecessor_id': fixed['id']}
+    state = dict(schema_version=1, active=None if closed else active, latest=latest, totals=totals,
                  evidence_level='self-report; no certification')
+    if prior:
+        state['superseded'] = prior
+    if displaced_at_start and reason == 'superseded':
+        state['superseded_at_start'] = displaced_at_start
     encoded = (json.dumps(state, ensure_ascii=False, indent=2) + '\n').encode()
     if len(encoded) > 128 * 1024:
         raise ValueError('task state too large; keep concise obligations and full derivations in evidence files')
     updates = {TASK_FILE: encoded}
-    note = (f'- 数学任务：`{fixed["id"]}`；已执行步骤：{active["steps"]}；结算：{reason}（作者自报，非认证）。\n'
-            f'- 持续目标：{fixed["objective"]}\n- 原始验收：{fixed["acceptance"]}\n'
+    note = (f'- 数学任务：`{fixed["id"]}`；已执行步骤：{step_count}；结算：{reason}（作者自报，非认证）。\n'
+            f'- 本步所选任务：{fixed["objective"]}\n- 该任务原始验收：{fixed["acceptance"]}\n'
             f'- 任务与未结义务：`{TASK_FILE}`；本次回传证据：{", ".join(value["bridge_evidence"])}')
+    if reason == 'superseded':
+        note += (f'\n- 后继任务：`{successor["id"]}`；{successor["objective"]}；验收：{successor["acceptance"]}。')
     routes = restored_routes(project) if result_name == 'ROUND_RESULT.json' else None
     if routes is not None and (result.get('route_changes') or
                               routes != read(project, ROUTE_FILE).get('routes', {})):
